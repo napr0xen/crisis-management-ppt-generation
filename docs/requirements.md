@@ -49,7 +49,7 @@ Max upload: `MAX_UPLOAD_MB=100`. Legacy binary formats (`.doc`, `.ppt`, `.xls`) 
 | NFR-3 | Performance targets (measured in Phase 12, M5 Pro, 14B model):<br>• ingest a 50-page text PDF ≤ 3 min<br>• Q&A answer ≤ 20 s<br>• map a 30-field template over 5 sources ≤ 10 min |
 | NFR-4 | Jobs survive a backend restart: all `running` jobs are re-queued at startup (up to 3 attempts), and retries are idempotent. |
 | NFR-5 | Uploads and artifacts are immutable. Every run and IR version is reproducible from stored rows and files. |
-| NFR-6 | Logs are structured JSON and never contain document text, chunk text, prompts, completions, filenames, or secrets. |
+| NFR-6 | Logs are structured JSON and never contain document text, chunk text, prompts, completions, filenames, or secrets. Sole exception: the opt-in local debugging setting `LOG_REJECTED_QUOTES` (default `false`, Phase 36) logs a rejected quote and a cited-chunk snippet, each truncated. |
 | NFR-7 | Python 3.12, `uv`, `ruff` clean, test coverage ≥ 80% on `src/doc_intel`. |
 
 ## 4. Security & isolation rules

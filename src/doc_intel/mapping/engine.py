@@ -81,10 +81,12 @@ from doc_intel.mapping.schemas import (
 from doc_intel.mapping.verifier import (
     MIN_QUOTE_CHARS,
     TYPED_TYPES,
+    anchored_span,
     bound_labels,
     canonical_value,
     derived_in_quotes,
     is_amount,
+    loose_span,
     normalize,
     source_text,
     states_value,
@@ -464,12 +466,80 @@ def _near_cited(hits: list[Hit], extraction: LLMExtraction[Any]) -> list[Hit]:
     return near or hits
 
 
-def _log_rejected(slot_id: str, codes: list[str]) -> None:
-    log.info("verification_rejected", slot_id=slot_id, codes=codes)  # codes only, never text
+def _log_rejected(slot_id: str, codes: list[str], quotes: Sequence[dict[str, Any]] = ()) -> None:
+    # codes and `_quote_facts` only; text only under LOG_REJECTED_QUOTES
+    log.info(
+        "verification_rejected",
+        slot_id=slot_id,
+        codes=codes,
+        **({"quotes": quotes} if quotes else {}),
+    )
+
+
+_DIGITS = re.compile(r"\d+(?:[.,]\d+)*")
+DEBUG_QUOTE_CHARS, DEBUG_SNIPPET_CHARS = 120, 160
+
+
+def _quote_facts(hits: list[Hit], extraction: LLMExtraction[Any]) -> list[dict[str, Any]]:
+    """Per quote of the reply, facts about why it failed, with no document text: its length,
+    whether the cited chunk was retrieved, the index of a retrieved chunk that holds it verbatim
+    (a mis-cited chunk), and the share of its words and numbers the cited chunk has. With
+    LOG_REJECTED_QUOTES (local debugging only) also the quote and a snippet of the cited chunk."""
+    debug = get_settings().log_rejected_quotes
+    out = []
+    for c in extraction.candidates:
+        for q in c.quotes:
+            cited = next((h for h in hits if str(h.chunk_id) == q.chunk_id.strip().lower()), None)
+            body = normalize(cited.text) if cited else ""
+            words = re.findall(r"\w{4,}", normalize(q.quote))
+            nums = _DIGITS.findall(q.quote)
+            holder = next(
+                (h.chunk_index for h in hits if normalize(q.quote) in normalize(h.text)), None
+            )
+            fact: dict[str, Any] = {
+                "quote_chars": len(q.quote),
+                "cited_retrieved": cited is not None,
+                "held_by_chunk_index": holder,
+                "word_share": round(sum(w in body for w in words) / len(words), 2)
+                if words
+                else None,
+                "number_share": round(sum(n in body for n in nums) / len(nums), 2)
+                if nums
+                else None,
+            }
+            if debug:
+                fact["rejected_quote"] = q.quote[:DEBUG_QUOTE_CHARS]
+                fact["chunk_snippet"] = cited.text[:DEBUG_SNIPPET_CHARS] if cited else None
+            out.append(fact)
+    return out
 
 
 _ESCALATED: ContextVar[set[Hashable] | None] = ContextVar("escalated", default=None)
 # the escalations one `map_fields` run made: the same rejection is never sent to the model twice
+_FUTILE: ContextVar[list[int] | None] = ContextVar("futile", default=None)
+# consecutive escalations of one `map_fields` run that changed no status (the circuit breaker)
+STRUCTURED_THINK_TOKENS = 512  # a figure, level or label needs no long reasoning
+
+
+UNFIXABLE_CODES = frozenset({"quote_not_in_chunk"})  # a citation slip, not a wrong value
+
+
+def _escalation_skip(fields: list[IRField], reason: str, unfixable: bool) -> str | None:
+    """Why an escalation would waste its thinking call, else None. `structured_slot`: a
+    verification failure of figure, level, label, chart or table slots whose quotes are in no
+    retrieved chunk even after Tiers 1-3 (`unfixable`: no semantic rejection such as a wrong row
+    or slot type, which a retry with its note does fix); live, 0 of 17 such retries changed a
+    status. `circuit_open`: THINK_ESCALATION_MAX_FUTILE escalations in a row of this run changed
+    no status."""
+    if reason == "verification_failed" and unfixable and fields and all(map(_structured, fields)):
+        return "structured_slot"
+    futile, limit = _FUTILE.get(), get_settings().think_escalation_max_futile
+    return "circuit_open" if futile is not None and limit and futile[0] >= limit else None
+
+
+def _think_budget(fields: list[IRField]) -> int:
+    budget = get_settings().think_escalation_max_tokens
+    return min(budget, STRUCTURED_THINK_TOKENS) if all(map(_structured, fields)) else budget
 
 
 def _feedback(
@@ -481,7 +551,9 @@ def _feedback(
         return []
     out = []
     for c in extraction.candidates:
-        code, note = _rejection(field, hits, c.value, _evidence(hits, c.quotes)) or (
+        code, note = _rejection(
+            field, hits, c.value, _cited(field, hits, c.value, c.quotes)[0]
+        ) or (
             "quote_not_verified",
             "it was not accepted for this slot: its quote did not verify or it belongs under "
             "another heading",
@@ -523,8 +595,14 @@ async def _escalated(
     failed = first.missing_reason == "evidence_failed_verification"
     rejected = _rejections(field, hits, extraction) if failed and extraction else []
     if rejected:
-        _log_rejected(field.field_id, [code for code, _ in rejected])
+        _log_rejected(
+            field.field_id, [code for code, _ in rejected], _quote_facts(hits, extraction)
+        )
     if not s.think_on_escalation or (reason := _escalation_reason(field, first, hits)) is None:
+        return first
+    unfixable = bool(rejected) and {code for code, _ in rejected} <= UNFIXABLE_CODES
+    if skip := _escalation_skip([field], reason, unfixable):
+        log.info("think_escalation_skipped", slot_id=field.field_id, reason=reason, gate=skip)
         return first
     start, after, error = time.monotonic(), first, None
     lists = field.expected_type in _LISTS
@@ -549,7 +627,7 @@ async def _escalated(
             ],
         )
     try:
-        budget = s.think_escalation_max_tokens
+        budget = _think_budget([field])
         extraction = await extract(llm, field, hits, retry=retry, think_budget=budget)
         if other_headings:  # the same heading check as the first pass
             extraction = await check_candidates(llm, field, hits, extraction, other_headings)
@@ -565,8 +643,19 @@ async def _escalated(
 
 
 def _log_escalation(
-    slot_id: str, reason: str, before: str, after: str, start: float, error: str | None
+    slot_id: str,
+    reason: str,
+    before: str,
+    after: str,
+    start: float,
+    error: str | None,
+    progress: bool | None = None,
 ) -> None:
+    """`progress`: whether the retry helped, when the status alone cannot tell (a group that
+    fills more cells and stays `partial`); else a changed status is progress."""
+    if (futile := _FUTILE.get()) is not None:
+        helped = before != after if progress is None else progress
+        futile[0] = 0 if helped else futile[0] + 1
     log.info(
         "think_escalation",
         slot_id=slot_id,  # a slug (IRField pattern), loggable as in ir_invalid
@@ -627,6 +716,8 @@ async def _synthesized(
     for cand in draft.items:
         quotes = _evidence(hits, cand.quotes)
         text = _BULLET.sub("", cand.value.strip())
+        if _off_topic_contact(field, [e.quote for e in quotes]):
+            continue  # written from a signature or contact sheet the slot never asked about
         if backing := _backing(text, [e.quote for e in quotes], field.mode == "synthesis"):
             weak |= backing == "weak"
             evidence += [e.model_copy(update={"item": len(values) if lists else 0}) for e in quotes]
@@ -986,34 +1077,112 @@ def _cell_value(cell: str, expected_type: str) -> tuple[Value, Any] | None:
     return _convert([cell] if expected_type in _LISTS else cell, expected_type)
 
 
+def _pools(hits: list[Hit], chunk_id: str) -> list[list[Hit]]:
+    """Where a quote is looked for, nearest first: its cited hit and the retrieved chunks right
+    before or after it, then every other retrieved hit (a small model copies a long chunk id
+    wrong, or cites the best-scored chunk for a line of another). Never an unretrieved chunk."""
+    cited = next((h for h in hits if str(h.chunk_id) == chunk_id.strip().lower()), None)
+    near = (
+        []
+        if cited is None
+        else [cited]
+        + [
+            h
+            for h in hits
+            if cited.chunk_index is not None
+            and h.document_id == cited.document_id
+            and h.chunk_index is not None
+            and abs(h.chunk_index - cited.chunk_index) == 1
+        ]
+    )
+    return [near, [h for h in hits if h not in near]]
+
+
+def _exact(hit: Hit, quote: str) -> str | None:
+    return quote if verify_quote([hit], str(hit.chunk_id), quote) else None
+
+
+def _loose_in(hit: Hit, quote: str) -> str | None:
+    return loose_span(hit.text, quote)
+
+
 def _located(hits: list[Hit], chunk_id: str, quote: str) -> list[tuple[Hit, str]]:
-    """(hit, quote) for a quote, verbatim in its cited hit. When it is not there but the cited
-    chunk was retrieved, the quote, else each of its lines, may be found in that chunk or a
-    retrieved chunk right before or after it (a small model cites the heading chunk next to a
-    table, or glues a table's header onto a later row). An unretrieved chunk id finds nothing."""
+    """(hit, quote) for a quote, verbatim in its cited hit (Tier 1). Else the quote, then each of
+    its lines (a table's header glued onto a later row), is looked for verbatim in `_pools`, then
+    formatting-insensitive (Tier 2, `loose_span`: Markdown, case, punctuation, number spacing),
+    and the source's own text of the span is the quote. Never an unretrieved chunk."""
     if (hit := verify_quote(hits, chunk_id, quote)) is not None:
         return [(hit, quote)]
-    cited = next((h for h in hits if str(h.chunk_id) == chunk_id.strip().lower()), None)
-    if cited is None:
-        return []
-    near = [cited] + [
-        h
-        for h in hits
-        if cited.chunk_index is not None
-        and h.document_id == cited.document_id
-        and h.chunk_index is not None
-        and abs(h.chunk_index - cited.chunk_index) == 1
-    ]
+    pools = _pools(hits, chunk_id)
     lines = [line.strip() for line in quote.splitlines()] if "\n" in quote else []
     found = []
     for part in [quote, *lines]:
         if sum(map(str.isalnum, part)) < MIN_QUOTE_CHARS:
             continue  # a separator row such as "| --- | --- |"
-        if hit := next((h for h in near if verify_quote([h], str(h.chunk_id), part)), None):
-            found.append((hit, part))
+        match = next(  # the cited chunk and its neighbors first, in either tier
+            (
+                (h, span)
+                for pool in pools
+                for tier in (_exact, _loose_in)
+                for h in pool
+                if (span := tier(h, part)) and len(span) <= MAX_QUOTE_CHARS
+            ),
+            None,
+        )
+        if match:
+            found.append(match)
             if part is quote:
                 break
     return found
+
+
+def _structured(field: IRField) -> bool:
+    """A figure, level, label, chart or table slot, not prose: typed, a row type, a slot type
+    other than free text, or a text box known to be too small for a sentence. A list, or a text
+    slot of unknown size, is not."""
+    size = field.fit_chars or field.constraints.max_chars
+    return (
+        field.expected_type in (*TYPED_TYPES, *_ROW_TYPES)
+        or (field.expected_type not in _LISTS and slot_type(field) not in (None, "free_text"))
+        or (field.expected_type == "text" and size is not None and size < MIN_PROSE_CHARS)
+    )
+
+
+def _short(field: IRField, value: Any) -> bool:
+    """A `_structured` slot's short scalar value (Tier 3 applies to it)."""
+    return (
+        isinstance(value, str | int | float)
+        and 0 < len(str(value).strip()) <= MIN_PROSE_CHARS
+        and _structured(field)
+    )
+
+
+def _cited(
+    field: IRField, hits: list[Hit], value: Any, quotes: list[LLMQuote]
+) -> tuple[list[Evidence], bool]:
+    """(evidence, anchored): the quotes that verify (Tiers 1-2, `_evidence`); for a `_short`
+    slot whose quotes all fail, Tier 3: the source line `anchored_span` finds for the value in the
+    quote's `_pools`. `anchored` marks Tier 3, whose value is at most `partial`."""
+    if (evidence := _evidence(hits, quotes)) or not _short(field, value):
+        return evidence, False
+    for q in quotes:
+        for pool in _pools(hits, q.chunk_id):
+            for h in pool:
+                span = anchored_span(h.text, str(value), q.quote)
+                if span and MIN_QUOTE_CHARS <= len(span) <= MAX_QUOTE_CHARS:
+                    return [_evidence_at(h, span)], True
+    return [], False
+
+
+def _evidence_at(hit: Hit, quote: str) -> Evidence:
+    return Evidence(
+        document_id=hit.document_id,
+        chunk_id=hit.chunk_id,
+        filename=hit.filename,
+        page_number=hit.page_number,
+        section_heading=hit.section_heading,
+        quote=quote,
+    )
 
 
 def _evidence(hits: list[Hit], quotes: list[LLMQuote]) -> list[Evidence]:
@@ -1026,16 +1195,7 @@ def _evidence(hits: list[Hit], quotes: list[LLMQuote]) -> list[Evidence]:
         for hit, quote in _located(hits, q.chunk_id, q.quote):
             if (hit.chunk_id, quote) not in seen:
                 seen.add((hit.chunk_id, quote))
-                evidence.append(
-                    Evidence(
-                        document_id=hit.document_id,
-                        chunk_id=hit.chunk_id,
-                        filename=hit.filename,
-                        page_number=hit.page_number,
-                        section_heading=hit.section_heading,
-                        quote=quote,
-                    )
-                )
+                evidence.append(_evidence_at(hit, quote))
     return evidence
 
 
@@ -1285,6 +1445,30 @@ def _slot_mismatch(field: IRField, value: Any) -> str | None:
     return None
 
 
+# An email, a web address, an international or area-code phone number of 9+ digits ("+1 234 567"
+# is a signed number), an "ext. 2418" or "extension: 2418" extension ("extension 12 months" is a
+# contract term); dates and amounts never match.
+_CONTACT = re.compile(
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://\S+|\bwww\.\S+"
+    r"|\+(?=(?:[ ()-]*\d){9})\d[\d ()-]{6,}\d|\((?=(?:[ ()-]*\d){9})\d{2,4}\) ?\d[\d -]{4,}\d"
+    r"|\bext\. ?\d{2,6}\b|\bextension: ?\d{2,6}\b",
+    re.IGNORECASE,
+)
+# shortcut: English/Spanish contact words only, add a language's words when its templates arrive.
+_CONTACT_WORDS = re.compile(
+    r"\b(?:contact\w*|e-?mail|phone|telephone|tel|mobile|extension|ext|fax|address|website|url"
+    r"|correo|tel[eé]fono|m[oó]vil|extensi[oó]n|direcci[oó]n|sitio web)\b",
+    re.IGNORECASE,
+)
+
+
+def _off_topic_contact(field: IRField, texts: Sequence[str]) -> bool:
+    """Every text holds contact details (`_CONTACT`) and the slot's label, description and
+    context ask for none: boilerplate such as a signature or contact sheet, not slot content."""
+    asks = _CONTACT_WORDS.search(f"{field.label} {field.description} {field.context or ''}")
+    return bool(texts) and not asks and all(_CONTACT.search(t) for t in texts)
+
+
 def _rejection(
     field: IRField, hits: list[Hit], value: Any, evidence: list[Evidence]
 ) -> tuple[str, str] | None:
@@ -1300,6 +1484,11 @@ def _rejection(
         )
     if line := _slot_mismatch(field, value):
         return "slot_type_mismatch", f"{shown} does not fit this slot. {line}"
+    typed = field.expected_type in TYPED_TYPES  # a number or date is never contact details
+    if isinstance(value, str) and not typed and _off_topic_contact(field, [value]):
+        return "off_topic_contact", (
+            f"{shown} is contact details; the slot {field.label[:60]!r} does not ask for them."
+        )
     if _amount_in_text(field.expected_type, field.context or field.label, str(value)):
         return _AMOUNT_CODE, _amount_note(field.context or field.label)
     if note := _rule_note(field, value, evidence, hits):
@@ -1333,26 +1522,31 @@ def _rejections(
 ) -> list[tuple[str, str]]:
     """(code, note) for each candidate `_candidates` drops."""
     found = (
-        _rejection(field, hits, c.value, _evidence(hits, c.quotes)) for c in extraction.candidates
+        _rejection(field, hits, c.value, _cited(field, hits, c.value, c.quotes)[0])
+        for c in extraction.candidates
     )
     return [r for r in found if r]
 
 
 def _candidates(
     field: IRField, hits: list[Hit], extraction: LLMExtraction[Any]
-) -> list[tuple[Value, list[Evidence]]]:
-    """Verified, deduplicated candidates as (value, evidence), LLM order kept."""
+) -> tuple[list[tuple[Value, list[Evidence]]], set[Any]]:
+    """Verified, deduplicated candidates as (value, evidence), LLM order kept, and the keys of
+    the values only Tier 3 backs (`_cited`)."""
     merged: dict[Any, tuple[Value, list[Evidence]]] = {}
+    strong: set[Any] = set()
     for cand in extraction.candidates:
-        evidence = _evidence(hits, cand.quotes)
+        evidence, anchored = _cited(field, hits, cand.value, cand.quotes)
         converted = _convert(cand.value, field.expected_type)
         if converted is None or _rejection(field, hits, cand.value, evidence):
             continue
         value, key = converted
+        if not anchored:
+            strong.add(key)
         known = merged.setdefault(key, (value, []))[1]
         have = {(e.chunk_id, e.quote) for e in known}
         known.extend(e for e in evidence if (e.chunk_id, e.quote) not in have)
-    return _drop_running_balance(field, hits, list(merged.values()))
+    return _drop_running_balance(field, hits, list(merged.values())), set(merged) - strong
 
 
 def _extractive(expected_type: str, value: Value, quotes: list[str]) -> bool:
@@ -1391,7 +1585,7 @@ def resolve(
     # shortcut: checked_documents is the requested set, it includes a source deleted mid-run.
     if extraction.not_found or not extraction.candidates:
         return _missing(field, "not_found_by_llm", checked_documents)
-    found = _candidates(field, hits, extraction)
+    found, weak = _candidates(field, hits, extraction)
     if not found:
         return _missing(field, "evidence_failed_verification", checked_documents)
     base: dict[str, Any] = {
@@ -1420,8 +1614,10 @@ def resolve(
         and field.mode == "synthesis"
         and not value_in_quotes(value, field.expected_type, quotes)
     )
+    converted = _convert(value, field.expected_type)
     partial = (
         _is_partial(field, value, extraction.incomplete)
+        or (converted is not None and converted[1] in weak)  # Tier 3 only: a line, not a quote
         or not _extractive(field.expected_type, value, quotes)
         or derived
     )
@@ -1638,15 +1834,21 @@ async def _escalated_group(
     reason = _group_reason(group, first, hits) or (_AMOUNT_CODE if notes else None)
     if not s.think_on_escalation or reason is None:
         return first
+    fields = _flat(group)
+    failed = [
+        f for f in fields if first[f.field_id].missing_reason == "evidence_failed_verification"
+    ]
+    if skip := _escalation_skip(failed, reason, not notes):
+        log.info("think_escalation_skipped", slot_id=fields[0].field_id, reason=reason, gate=skip)
+        return first
     start, after, error = time.monotonic(), first, None
     try:
-        budget = s.think_escalation_max_tokens
+        budget = _think_budget(fields)
         after = await _group_pass(llm, group, hits, docs, other_headings, budget, notes)
     except LLMError as exc:  # best effort, as for one slot
         error = type(exc).__name__
     more = sum(map(sum, _filled_grid(group, after))) > sum(map(sum, _filled_grid(group, first)))
     kept = after if more else first  # the whole group: rows never mix the two passes
-    fields = _flat(group)
     _log_escalation(
         fields[0].field_id,
         reason,
@@ -1654,6 +1856,7 @@ async def _escalated_group(
         _group_status([kept[f.field_id] for f in fields]),
         start,
         error,
+        progress=more,
     )
     return kept
 
@@ -1819,6 +2022,13 @@ def _restates(text: str, numbers: set[Any]) -> bool:
     return canonical_value(text, "number") in numbers and len(words) <= 1
 
 
+def _same_figure(a: Value, b: Value) -> bool:
+    """One figure written two ways ("3.84m", "AED 3.84m"): both only restate the same number
+    (`_restates`), so a measure's name holding it ("Top 5 suppliers") is not one."""
+    n = canonical_value(str(b), "number")
+    return n is not None and _restates(str(a), {n}) and _restates(str(b), {n})
+
+
 def _record_results(
     group: list[list[IRField]],
     hits: list[Hit],
@@ -1860,8 +2070,13 @@ def _record_results(
             ):
                 loose |= value is None  # an unsupported cell; a shifted one is just dropped
                 results[field.field_id] = _missing(field, "evidence_failed_verification", docs)
-            elif any(normalize(str(v)) == normalize(str(value[0])) for v, _ in kept.values()):
-                # one source value never fills two slots of one tile (a value and its caption)
+            elif any(
+                normalize(str(v)) == normalize(str(value[0]))
+                or (field.card and _same_figure(v, value[0]))
+                for v, _ in kept.values()
+            ):
+                # one source value never fills two slots of one tile (a value and its caption),
+                # also in two forms ("3.84m" and "AED 3.84m")
                 results[field.field_id] = _missing(field, "evidence_failed_verification", docs)
             else:
                 kept[j] = (value[0], by)
@@ -1890,6 +2105,35 @@ def _record_results(
                 conflict_details=None,
                 provenance="rag",
             )
+    return _shared_figures(group, results)
+
+
+def _shared_figures(
+    group: list[list[IRField]], results: dict[str, FieldMappingResult]
+) -> dict[str, FieldMappingResult]:
+    """One figure in the same slot of two or more cards ("3.84" in three KPI tiles): which card it
+    belongs to is the model's guess, so each such cell is `partial`, never picked or dropped. A
+    word ("Medium" on two risk cards) may repeat."""
+    for j in range(max(map(len, group), default=0)):
+        cells = [
+            r
+            for row in group
+            if j < len(row)
+            and row[j].card
+            and (r := results.get(row[j].field_id)) is not None
+            and r.status == "populated"
+            and canonical_value(str(r.value), "number") is not None
+        ]
+        for r in cells:
+            n = canonical_value(str(r.value), "number")
+            if sum(canonical_value(str(o.value), "number") == n for o in cells) > 1:
+                results[r.field_id] = r.model_copy(
+                    update={
+                        "status": "partial",
+                        "confidence": CONF_PARTIAL,
+                        "missing_reason": "insufficient_evidence",
+                    }
+                )
     return results
 
 
@@ -2329,11 +2573,12 @@ async def map_fields(
     on_field: Callable[[int, str], Awaitable[None]] | None = None,
 ) -> dict[str, FieldMappingResult]:
     """`_map_fields` with a fresh `_ESCALATED` memo for the run."""
-    token = _ESCALATED.set(set())
+    token, futile = _ESCALATED.set(set()), _FUTILE.set([0])
     try:
         return await _map_fields(ctx, fields, document_ids, retriever, llm, on_field)
     finally:
         _ESCALATED.reset(token)
+        _FUTILE.reset(futile)
 
 
 async def _map_fields(

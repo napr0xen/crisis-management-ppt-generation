@@ -286,8 +286,9 @@ async def test_unbacked_item_is_dropped_and_the_field_is_partial(d):
 @BOTH
 async def test_quote_outside_the_retrieved_chunks_drops_the_item(d):
     hit = _hit(d["text"])
-    other = _hit(d["text"])  # same words, never retrieved
-    synth = _synth((d["items"][0], other, d["quotes"][0]), (d["items"][1], hit, d["quotes"][1]))
+    elsewhere = "A line only an unretrieved chunk holds."
+    other = _hit(elsewhere)  # never retrieved
+    synth = _synth((d["items"][0], other, elsewhere), (d["items"][1], hit, d["quotes"][1]))
     r, _, _ = await _run(d, _extraction(hit, d["quotes"][0], [d["paraphrase"]]), [synth], hit=hit)
     assert (r.status, r.value) == ("partial", [d["items"][1]])
     assert [e.item for e in r.evidence] == [0]

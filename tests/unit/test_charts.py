@@ -322,11 +322,16 @@ def test_one_verified_point_is_missing():
 
 
 def test_quote_from_a_chunk_that_was_not_retrieved_is_rejected():
-    hit, other = _hit(RAIN), _hit(RAIN)
+    # the points are only in a chunk the retrieval never returned
+    hit, other = _hit(LOANS), _hit(RAIN)
     rows = _rows(
         other, [(["January", "82"], "January 82 mm"), (["February", "64"], "February 64 mm")]
     )
     assert _chart_result(_chart(), [hit], rows, DOCS).status == "missing"
+    # the same lines in a retrieved chunk are credited to it (Phase 36: a mis-cited chunk id)
+    held = _hit(RAIN)
+    r = _chart_result(_chart(), [held], rows, DOCS)
+    assert r.status == "populated" and {e.chunk_id for e in r.evidence} == {held.chunk_id}
 
 
 def test_injected_chunk_text_and_a_different_number_never_back_a_value():

@@ -423,10 +423,11 @@ async def test_typed_cells_are_canonical_and_checked_against_the_quote():
 
 
 async def test_a_quote_from_an_unretrieved_chunk_is_rejected():
-    fields, hit, _, _ = _setup("slots")
-    other = _hit(LOG[0])  # same text, but never shown to the LLM
+    fields, _, _, _ = _setup("slots")
+    other = _hit(LOG[0])  # the only chunk with the line, never shown to the LLM
     reply = _seq([(LOG_ROWS[0], [(other, LOG[0])])])
-    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    shown = _hit("Unrelated text about parking.")
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([shown]), FakeLLM(reply))
     assert {r.status for r in results.values()} == {"missing"}
     assert results["g1_0"].missing_reason == "evidence_failed_verification"
 

@@ -84,16 +84,26 @@ async def test_a_quote_cited_to_the_adjacent_chunk_is_credited_to_the_chunk_hold
 
 
 @pytest.mark.parametrize("name", NEIGHBOURS)
-async def test_recovery_never_reads_a_non_adjacent_or_unretrieved_chunk(name):
+async def test_a_quote_cited_to_any_retrieved_chunk_is_credited_to_the_one_holding_it(name):
+    # Phase 36, live: a small model cites the best-scored chunk (or a mangled id) for a line of
+    # another retrieved chunk; the evidence is the chunk that holds the quote
     intro, table, quote, value = NEIGHBOURS[name]
     before, gap, holder = _doc(intro, "Unrelated text about parking.", table)
-    llm = FakeLLM(_ext((value, [(before, quote)])))
-    r = await map_field(CTX, _field("Level"), DOCS, FakeRetriever([before, gap, holder]), llm)
-    assert (r.status, r.missing_reason) == ("missing", "evidence_failed_verification")
-    ghost = _hit(table)  # holds the quote but was never retrieved
+    for cited in (before, _hit(table)):  # a non-adjacent chunk, and an id never retrieved
+        llm = FakeLLM(_ext((value, [(cited, quote)])))
+        r = await map_field(CTX, _field("Level"), DOCS, FakeRetriever([before, gap, holder]), llm)
+        assert r.status == "populated" and r.value == value
+        assert [(e.chunk_id, e.quote) for e in r.evidence] == [(holder.chunk_id, quote)]
+
+
+@pytest.mark.parametrize("name", NEIGHBOURS)
+async def test_recovery_never_reads_an_unretrieved_chunk(name):
+    intro, table, quote, value = NEIGHBOURS[name]
+    before, gap = _doc(intro, "Unrelated text about parking.")
+    ghost = _hit(table)  # the only chunk with the quote, never retrieved
     llm = FakeLLM(_ext((value, [(ghost, quote)])))
-    r = await map_field(CTX, _field("Level"), DOCS, FakeRetriever([before, holder]), llm)
-    assert r.status == "missing"
+    r = await map_field(CTX, _field("Level"), DOCS, FakeRetriever([before, gap]), llm)
+    assert (r.status, r.missing_reason) == ("missing", "evidence_failed_verification")
 
 
 ROWS = {

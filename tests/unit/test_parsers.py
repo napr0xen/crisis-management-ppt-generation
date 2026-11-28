@@ -1,4 +1,7 @@
+from io import BytesIO
+
 import pytest
+from docx import Document
 
 from doc_intel.ingestion.docling_parser import parse_docx, parse_pdf, parse_pptx
 from doc_intel.ingestion.native_parsers import parse_csv, parse_md, parse_txt, parse_xlsx
@@ -169,3 +172,24 @@ def test_pdf_over_the_page_cap_fails(monkeypatch):
     monkeypatch.setattr(docling_parser, "MAX_PAGES", 1)
     with pytest.raises(Exception):  # noqa: B017 (Docling's own error type; pipeline wraps it)
         parse_pdf(sources.text_pdf())
+
+
+@pytest.mark.slow
+def test_docx_rich_cells_stay_in_their_table():
+    # a formatted cell (bold run, two paragraphs) is a Docling rich cell whose paragraphs hang
+    # under the table: they must not come back as loose text detached from their header
+    doc = Document()
+    doc.add_paragraph("Figures follow.")
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).paragraphs[0].add_run("Measure").bold = True
+    table.cell(0, 1).paragraphs[0].add_run("Final").bold = True
+    table.cell(1, 0).text = "On-time delivery"
+    table.cell(1, 1).paragraphs[0].add_run("91.2%").italic = True
+    table.cell(1, 1).add_paragraph("restated")
+    buf = BytesIO()
+    doc.save(buf)
+    parsed = parse_docx(buf.getvalue())
+    [tbl] = _tables(parsed)
+    assert tbl.rows[0] == ["Measure", "Final"]
+    assert "91.2%" in tbl.rows[1][1]
+    assert _texts(parsed) == ["Figures follow."]

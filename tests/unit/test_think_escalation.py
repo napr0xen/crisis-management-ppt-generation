@@ -6,6 +6,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from doc_intel.core.config import get_settings
+from doc_intel.mapping.engine import STRUCTURED_THINK_TOKENS as SHORT
 from doc_intel.mapping.engine import map_field, map_fields, map_group
 from tests.fakes import FakeLLM
 from tests.unit.test_batch_mapping import TEXT, _entry, _reply, _slot
@@ -53,7 +54,8 @@ def _reply1(*cands, incomplete=False):
 
 ONE = _reply1(_cand("12000", (H1, Q1)))
 TWO = _reply1(_cand("12000", (H1, Q1)), _cand("15400", (H2, Q2)))
-UNVERIFIED = _reply1(_cand("9000", (H1, "9,000 customers were affected")))
+# a wrong value with a real quote (number_not_in_quote): a retry with its note can fix it
+UNVERIFIED = _reply1(_cand("9000", (H1, Q1)))
 HIGH = H1.model_copy(update={"score": 0.9})
 
 
@@ -86,7 +88,8 @@ async def test_each_trigger_retries_exactly_once_with_the_thinking_budget(
     with capture_logs() as logs:
         r = await _map(llm, hits)
     assert (r.status, r.value) == ("populated", 12000)
-    assert llm.thinks == [False, True] and llm.budgets == [None, 2048]
+    # a number slot is structured: its retry thinks within the smaller budget
+    assert llm.thinks == [False, True] and llm.budgets == [None, SHORT]
     [event] = [e for e in logs if e["event"] == "think_escalation"]
     assert (event["slot_id"], event["reason"]) == ("f", reason)
     assert (event["before_status"], event["after_status"]) == (before, "populated")
@@ -109,7 +112,7 @@ async def test_a_synthesis_slot_conflict_still_escalates():
     llm = FakeLLM(TWO, ONE)
     f = _synthesis(_field("number"))
     r = await map_field(CTX, f, DOCS, FakeRetriever([H1, H2]), llm)
-    assert (r.status, llm.budgets) == ("populated", [None, 2048])
+    assert (r.status, llm.budgets) == ("populated", [None, SHORT])
 
 
 async def test_a_synthesis_group_high_score_miss_never_thinks():
@@ -208,7 +211,6 @@ async def test_a_populated_table_never_escalates():
     [
         (lambda h: _rows_reply([], True), "high_score_miss"),  # an empty table
         (lambda h: _trips(h, NO_STUDENTS), "missing_column"),
-        (lambda h: _rows_reply([(["x", "y", "z"], [(h, TRIPS[0])])]), "verification_failed"),
     ],
 )
 async def test_a_table_escalates_once_and_keeps_the_thinking_rows(first, reason):
@@ -217,7 +219,7 @@ async def test_a_table_escalates_once_and_keeps_the_thinking_rows(first, reason)
     with capture_logs() as logs:
         r = await _table(llm, hit)
     assert (r.status, r.value) == ("populated", TRIP_ROWS)
-    assert llm.budgets == [None, 2048] and llm.thinks == [True, True]
+    assert llm.budgets == [None, SHORT] and llm.thinks == [True, True]
     event = _event(logs)
     assert (event["slot_id"], event["reason"], event["after_status"]) == ("t", reason, "populated")
 
@@ -235,7 +237,7 @@ async def test_a_failed_table_escalation_keeps_the_first_rows_and_never_loops(se
     llm = FakeLLM(_trips(hit, NO_STUDENTS), second, second)  # INVALID twice: the repair call
     r = await _table(llm, hit)
     assert (r.status, r.value) == ("partial", NO_STUDENTS)
-    assert llm.budgets[:2] == [None, 2048] and set(llm.budgets[2:]) <= {2048}
+    assert llm.budgets[:2] == [None, SHORT] and set(llm.budgets[2:]) <= {SHORT}
 
 
 async def test_an_escalation_that_fills_fewer_cells_keeps_the_first_pass():
@@ -243,25 +245,27 @@ async def test_an_escalation_that_fills_fewer_cells_keeps_the_first_pass():
     fewer = _rows_reply([(NO_STUDENTS[0], [(hit, TRIPS[0])])])
     llm = FakeLLM(_trips(hit, NO_STUDENTS), fewer)
     assert (await _table(llm, hit)).value == NO_STUDENTS
-    assert llm.budgets == [None, 2048]
+    assert llm.budgets == [None, SHORT]
 
 
 def _points(hit, *points):
     return _rows_reply([([c, n], [(hit, f"{c} {n} mm")]) for c, n in points])
 
 
-async def test_a_chart_with_one_verified_point_escalates_once():
+async def test_a_chart_or_table_verification_failure_is_not_escalated():
+    # Phase 36: a structured group whose cells no quote backs gains nothing from thinking
     hit = _high(RAIN)
     one = _points(hit, ("January", "82"))  # one point is no chart: verification failed
-    llm = FakeLLM(one, _points(hit, ("January", "82"), ("February", "64")))
+    llm = FakeLLM(one)
     with capture_logs() as logs:
         out = await map_group(CTX, [[_chart()]], DOCS, FakeRetriever([hit]), llm)
-    assert (out["c"].status, out["c"].value) == (
-        "populated",
-        [["January", "82"], ["February", "64"]],
-    )
-    assert llm.budgets == [None, 2048]
-    assert _event(logs)["reason"] == "verification_failed"
+    assert (out["c"].status, out["c"].missing_reason) == ("missing", "evidence_failed_verification")
+    assert llm.budgets == [None]
+    [skip] = [e for e in logs if e["event"] == "think_escalation_skipped"]
+    assert (skip["reason"], skip["gate"]) == ("verification_failed", "structured_slot")
+    hit = _high("\n".join(TRIPS))
+    llm = FakeLLM(_rows_reply([(["x", "y", "z"], [(hit, TRIPS[0])])]))
+    assert (await _table(llm, hit)).status == "missing" and llm.budgets == [None]
 
 
 def _roster(hit, rows):
@@ -348,15 +352,28 @@ async def test_a_verification_failure_retry_names_the_rejected_value_and_code():
     assert "Your previous extraction '9000' was rejected because " in text
     assert "Re-read the chunks and give a valid number for 'Customers'" in text
     assert (r.status, r.value) == ("populated", 12000)
-    assert llm.budgets == [None, 2048]
+    assert llm.budgets == [None, SHORT]
 
 
-async def test_the_retry_names_the_rejection_code_of_a_dropped_quote():
-    wrong_chunk = _reply1(_cand("12000", (H2, Q1)))  # the quote is not in the chunk it cites
-    llm = FakeLLM(wrong_chunk, _reply1(_cand("15400", (H2, Q2))))  # narrowed to the cited chunk
+async def test_a_quote_cited_to_the_wrong_chunk_is_credited_to_its_holder_without_a_retry():
+    # Phase 36, live: the model cites the best-scored chunk for a line of another one
+    wrong_chunk = _reply1(_cand("12000", (H2, Q1)))  # Q1 is in H1, not the cited H2
+    llm = FakeLLM(wrong_chunk)
     r = await _map(llm)
-    assert "'12000' was rejected because quote_not_in_chunk" in _escalated_text(llm)
-    assert (r.status, r.value) == ("populated", 15400)
+    assert (r.status, r.value) == ("populated", 12000)
+    assert [(e.chunk_id, e.quote) for e in r.evidence] == [(H1.chunk_id, Q1)]
+    assert llm.thinks == [False]
+
+
+async def test_a_structured_slot_whose_quote_is_in_no_chunk_is_not_escalated():
+    invented = _reply1(_cand("9000", (H1, "9,000 customers were affected")))
+    llm = FakeLLM(invented)
+    with capture_logs() as logs:
+        r = await _map(llm, [HIGH, H2])
+    assert (r.status, r.missing_reason) == ("missing", "evidence_failed_verification")
+    assert llm.thinks == [False]
+    [skip] = [e for e in logs if e["event"] == "think_escalation_skipped"]
+    assert skip["gate"] == "structured_slot"
 
 
 async def test_a_candidate_dropped_without_a_code_still_gets_a_generic_note(monkeypatch):

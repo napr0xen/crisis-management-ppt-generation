@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     think_escalation_max_tokens: int = 2048  # clamped to 512..4096
     # a `missing` field escalates only if a retrieved chunk scored at least this (Hit.score)
     think_escalation_score_threshold: float = 0.65
+    # after this many escalations in a row of one run changed no status, the rest are skipped
+    think_escalation_max_futile: int = Field(default=4, ge=0)  # 0: never
+    # local debugging only: `verification_rejected` then carries the rejected quote and a snippet
+    # of its cited chunk, document text the logs otherwise never hold (guardrail 6)
+    log_rejected_quotes: bool = False
     # tokens of retrieved chunks (headers included) handed to the LLM per call
     retrieval_context_tokens: int = Field(default=4500, ge=512)
     qdrant_collection: str = "doc_chunks"  # tests use their own collection

@@ -430,6 +430,18 @@ def confirm_bands(elements: list[ParsedElement], bands: dict[int, str]) -> list[
     ]
 
 
+def _in_table(item, doc) -> bool:
+    """A rich cell's content (Word: a formatted or multi-paragraph cell) hangs under its table and
+    is already in the table's rows; only the table's own captions and footnotes are kept."""
+    child, ref = item, item.parent
+    while ref is not None:
+        node = ref.resolve(doc)
+        if isinstance(node, TableItem):
+            return child.self_ref not in {r.cref for r in (*node.captions, *node.footnotes)}
+        child, ref = node, node.parent
+    return False
+
+
 def _parse(data: bytes, ext: str) -> ParsedDocument:
     # The name only tells Docling the format; the real filename never reaches the parser.
     # Over MAX_PAGES Docling raises, so the document fails instead of holding the single worker
@@ -445,6 +457,8 @@ def _parse(data: bytes, ext: str) -> ParsedDocument:
     # Page headers/footers are Docling's furniture layer, left out of iterate_items by default.
     layers = {ContentLayer.BODY, ContentLayer.FURNITURE} if pdf else {ContentLayer.BODY}
     for item, _level in doc.iterate_items(included_content_layers=layers):
+        if _in_table(item, doc):
+            continue
         # PDF: page number; PPTX: slide number; DOCX: no provenance.
         page = item.prov[0].page_no if getattr(item, "prov", None) else None
         box = _box(item, doc, page) if pdf else None

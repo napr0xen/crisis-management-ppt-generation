@@ -7,7 +7,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from doc_intel.core.config import get_settings
-from doc_intel.mapping.engine import _near_cited, map_field, map_fields
+from doc_intel.mapping.engine import STRUCTURED_THINK_TOKENS, _near_cited, map_field, map_fields
 from tests.fakes import FakeLLM
 from tests.unit.test_mapping_engine import (
     CTX,
@@ -85,7 +85,8 @@ async def test_a_rejection_reason_is_logged_and_sent_to_the_retry_over_the_cited
     with capture_logs() as logs:
         r = await map_field(CTX, _field(expected_type), DOCS, FakeRetriever([hit, FAR]), llm)
     assert (r.status, r.value) == ("populated", value)
-    assert llm.budgets == [None, 2048]  # the thinking retry
+    # the thinking retry, within the smaller budget of a structured slot
+    assert llm.budgets == [None, 2048 if expected_type == "text" else STRUCTURED_THINK_TOKENS]
     assert _codes(logs) == [[code]]
     retry = llm.calls[1][0]
     assert code in _last_user(llm, 1)  # the reason goes back to the model
@@ -99,17 +100,42 @@ async def test_reason_codes_are_logged_without_values_or_quotes():
     with capture_logs() as logs:
         await map_field(CTX, _field("number"), DOCS, FakeRetriever([OUTAGE]), llm)
     [event] = [e for e in logs if e["event"] == "verification_rejected"]
-    assert set(event) == {"event", "log_level", "slot_id", "codes"}
+    assert set(event) == {"event", "log_level", "slot_id", "codes", "quotes"}
+    [facts] = event["quotes"]
+    assert set(facts) == {
+        "quote_chars",
+        "cited_retrieved",
+        "held_by_chunk_index",
+        "word_share",
+        "number_share",
+    }
     assert "9000" not in json.dumps(event) and "customers" not in json.dumps(event)
 
 
-async def test_an_uncited_chunk_id_retries_over_every_chunk():
+async def test_the_rejected_quote_and_a_snippet_are_logged_only_when_opted_in(monkeypatch):
+    monkeypatch.setenv("LOG_REJECTED_QUOTES", "true")
+    get_settings.cache_clear()
+    try:
+        llm = FakeLLM(CASES["missing_number"][1], NOT_FOUND)
+        with capture_logs() as logs:
+            await map_field(CTX, _field("number"), DOCS, FakeRetriever([OUTAGE]), llm)
+    finally:
+        monkeypatch.delenv("LOG_REJECTED_QUOTES")
+        get_settings.cache_clear()
+    [event] = [e for e in logs if e["event"] == "verification_rejected"]
+    [facts] = event["quotes"]
+    assert facts["rejected_quote"] == OUTAGE_Q
+    assert facts["chunk_snippet"] == OUTAGE.text[:160]
+
+
+async def test_an_uncited_chunk_id_is_credited_to_the_retrieved_chunk_holding_the_quote():
+    # Phase 36: a mangled chunk id no longer loses a verbatim quote
     stray = _reply({"value": "12000", "quotes": [{"chunk_id": "nope", "quote": OUTAGE_Q}]})
-    llm = FakeLLM(stray, CASES["missing_number"][3])
+    llm = FakeLLM(stray)
     with capture_logs() as logs:
         r = await map_field(CTX, _field("number"), DOCS, FakeRetriever([OUTAGE, FAR]), llm)
-    assert r.status == "populated" and _codes(logs) == [["quote_not_in_chunk"]]
-    assert FAR.text in llm.calls[1][0][1]["content"]
+    assert (r.status, r.value) == ("populated", 12000) and _codes(logs) == []
+    assert [e.chunk_id for e in r.evidence] == [OUTAGE.chunk_id] and llm.thinks == [False]
 
 
 async def test_conflicts_retry_without_reasons():

@@ -87,6 +87,79 @@ def verify_quote(hits: list[Hit], chunk_id: str, quote: str) -> Hit | None:
     return None
 
 
+def _loose(s: str) -> tuple[str, list[int]]:
+    """`s` without case, Markdown, punctuation or spacing, and each kept character's index in `s`.
+    Letters, digits, % and currency signs stay; '.' and ',' only between two digits; a space only
+    between two digits, so "10-12" never reads as 1012 and "AED 3.84 m" reads as "AED3.84m"."""
+    chars: list[tuple[str, int]] = []
+    for i, ch in enumerate(s):
+        between = 0 < i < len(s) - 1 and s[i - 1].isdigit() and s[i + 1].isdigit()
+        for c in unicodedata.normalize("NFKC", ch).casefold().translate(_PUNCT):
+            if c.isalnum() or c == "%" or _is_symbol(c) or (c in ".," and between):
+                chars.append((c, i))
+            elif chars and chars[-1][0] != " ":
+                chars.append((" ", i))
+    kept = [
+        (c, i)
+        for k, (c, i) in enumerate(chars)
+        if c != " "
+        or (k and chars[k - 1][0].isdigit() and k + 1 < len(chars) and chars[k + 1][0].isdigit())
+    ]
+    return "".join(c for c, _ in kept), [i for _, i in kept]
+
+
+def loose_span(text: str, quote: str) -> str | None:
+    """Tier 2 of quote verification: the span of `text` that `quote` says once case, Markdown,
+    punctuation and number/currency spacing are ignored, copied as the source wrote it, on word
+    boundaries ("5m revenue" is not inside "15m revenue"). None when the quote keeps under
+    MIN_QUOTE_CHARS characters or the text does not say it."""
+    q, _ = _loose(quote)
+    if len(q) < MIN_QUOTE_CHARS:
+        return None
+    t, at = _loose(text)
+    k = t.find(q)
+    while k >= 0:
+        a, b = at[k], at[k + len(q) - 1] + 1
+        if not (a and text[a - 1].isalnum()) and not (b < len(text) and text[b].isalnum()):
+            return text[a:b]
+        k = t.find(q, k + 1)
+    return None
+
+
+_WINDOW = re.compile(r"\n|(?<=[.!?;])\s+")  # a chunk's lines, long ones cut into sentences
+MIN_ANCHOR = 0.5
+
+
+def anchored_span(text: str, value: str, quote: str) -> str | None:
+    """Tier 3, for a short structured value (a figure, a level, a label) whose quote is in no
+    chunk: the one line or sentence of `text` that states the value (every number it has, else
+    the value as whole words) and the quote's anchors (every other number the quote states, or at
+    least half its other content words). A quote with no anchor needs a line that alone states the
+    value. Copied from `text`, so the citation is verbatim; None otherwise."""
+    v, q = normalize(value), normalize(quote)
+    nums = _numbers(v)
+    if not nums and not any(c.isalpha() for c in v):
+        return None
+    own = set(_WORDS.findall(v))
+    words = [w for w in dict.fromkeys(_WORDS.findall(q)) if not w.isdigit() and w not in own]
+    others = _numbers(q) - nums
+    whole = re.compile(rf"(?<!\w){re.escape(v)}(?!\w)")
+    scored = []
+    for line in filter(None, (s.strip() for s in _WINDOW.split(text))):
+        n = normalize(line)
+        stated = _numbers(n, True)
+        if not (nums <= stated if nums else whole.search(n)):
+            continue
+        have = [w for w in _WORDS.findall(n) if not w.isdigit()]
+        hit = sum(any(w[: (k := min(_STEM, len(w), len(h)))] == h[:k] for h in have) for w in words)
+        share = hit / len(words) if words else 0.0
+        scored.append((bool(others) and others <= stated, share, line))
+    if not words and not others:
+        return scored[0][2] if len(scored) == 1 else None
+    best = max(scored, key=lambda s: s[:2], default=None)
+    return best[2] if best and (best[0] or best[1] >= MIN_ANCHOR) else None
+
+
 _NUMBER_CI = re.compile(_NUMBER.pattern, re.IGNORECASE)  # source_text keeps the source's case
 
 
