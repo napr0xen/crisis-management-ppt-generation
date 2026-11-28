@@ -11,7 +11,7 @@ from doc_intel.embeddings.schemas import Hit
 from doc_intel.ingestion.schemas import TableRow
 from doc_intel.mapping.verifier import _NUMBER, is_amount, normalize
 from doc_intel.templates.ir_builder import _direction, _words
-from doc_intel.templates.schemas import Derivation, ExpectedType
+from doc_intel.templates.schemas import Derivation, DerivationDraft, ExpectedType
 
 _ROW_ID = re.compile(r"^(.+)-R(\d+)$")
 _TAG = re.compile(r"(?<![^\W\d_])(cr|dr)\.?(?![^\W\d_])", re.IGNORECASE)
@@ -291,7 +291,7 @@ def _balance(header: str) -> bool:
     return bool(_BALANCE_WORDS & _words((header,))[0])
 
 
-def _amount(table: Table, spec: Derivation, tag: str | None) -> str:
+def _amount(table: Table, spec: DerivationDraft, tag: str | None) -> str:
     """The amount column: the numeric column whose header names the wanted direction, else the one
     holding both CR and DR tags (also for an untagged group_sum), else the only numeric one (unless
     the LLM named another real header), else the LLM's when numeric or when every cell of it parses
@@ -341,7 +341,7 @@ def _repeats(table: Table, header: str) -> bool:
     return len(set(_data(table, header))) < len(_data(table, header))
 
 
-def _group(table: Table, spec: Derivation) -> str:
+def _group(table: Table, spec: DerivationDraft) -> str:
     """The group column: the LLM's when it names a header whose values repeat or share a
     delimiter (`_sep`), else the one non-numeric column whose values repeat; code
     `group_ambiguous` otherwise (an all-distinct column, unless its header names the group,
@@ -353,7 +353,7 @@ def _group(table: Table, spec: Derivation) -> str:
     return rep[0] if len(rep) == 1 else "group_ambiguous"
 
 
-def resolve_columns(table: Table, spec: Derivation, tag: str | None) -> Derivation | str:
+def resolve_columns(table: Table, spec: DerivationDraft, tag: str | None) -> DerivationDraft | str:
     """`spec` with every named header replaced by the table's real one (equal after `normalize`),
     the amount column (also of a count with a tag) and group column found from the table's
     structure (`_amount`, `_group`), and `group_sep` set from the group column's values; a

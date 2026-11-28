@@ -474,3 +474,89 @@ async def test_directional_counts_count_the_rows_of_their_own_direction():
         "T1-R04",
         "T1-R07",
     ]
+
+
+# ---- the binder's raw reply is normalised by code before it is checked --------------------------
+_STRAY = [
+    {"op": "sum", "group_by": "Description"},
+    {"op": "sum", "minus": "Transaction amount"},
+    {"op": "count", "rank": 2},
+    {"op": "sum", "pick": "Description"},
+    {"op": "sum", "group_sep": "·"},
+    {"op": "lookup"},
+    {"op": "count", "filter": "positive"},
+]
+
+
+@pytest.mark.parametrize("extra", _STRAY)
+def test_binder_reply_accepts_a_draft_the_strict_check_would_reject(extra):
+    from doc_intel.mapping.schemas import LLMDerivation
+
+    spec = {"column": "Transaction amount", **extra}
+    reply = json.dumps({"table": "t1", "derivation": spec})
+    assert LLMDerivation.model_validate_json(reply).derivation is not None
+    with pytest.raises(ValueError):
+        Derivation.model_validate(spec)
+
+
+def _draft(**kw):
+    from doc_intel.templates.schemas import DerivationDraft
+
+    return DerivationDraft(column="Transaction amount", **kw)
+
+
+def _stmt_table():
+    from doc_intel.mapping.derived import tables
+
+    return tables([_stmt_hit()])[0]
+
+
+def test_with_intent_normalises_the_draft_for_the_intent_op():
+    from doc_intel.mapping.engine import _with_intent
+
+    f, t = _named("total_deposits", "Total Deposits"), _stmt_table()
+    out = _with_intent(f, _draft(op="group_sum", group_by="Description"), t, ("sum", "CR"))
+    assert isinstance(out, Derivation) and (out.op, out.group_by, out.group_sep) == (
+        "sum",
+        None,
+        None,
+    )
+    out = _with_intent(f, _draft(op="sum", rank=3, pick="Description"), t, ("top", "CR"))
+    assert isinstance(out, Derivation) and (out.op, out.pick, out.rank) == (
+        "top",
+        "Description",
+        None,
+    )
+    out = _with_intent(f, _draft(op="sum", rank=3, pick="Description"), t, ("sum", "CR"))
+    assert isinstance(out, Derivation) and (out.pick, out.rank) == (None, None)
+
+
+def test_with_intent_without_intent_normalises_and_fails_closed():
+    from doc_intel.mapping.engine import _with_intent
+
+    f, t = _named("x", "X"), _stmt_table()
+    out = _with_intent(f, _draft(op="sum", minus="Transaction amount", tag="CR"), t, None)
+    assert isinstance(out, Derivation) and (out.op, out.minus, out.tag) == ("sum", None, "CR")
+    assert _with_intent(f, _draft(op="lookup"), t, None) == "derivation_inconsistent"
+
+
+def test_with_intent_without_intent_keeps_the_binder_tag_on_diff():
+    from doc_intel.mapping.engine import _with_intent
+
+    f, t = _named("x", "X"), _stmt_table()
+    out = _with_intent(f, _draft(op="diff", minus="Balance", tag="CR"), t, None)
+    assert isinstance(out, Derivation) and (out.op, out.minus, out.tag) == ("diff", "Balance", "CR")
+    out = _with_intent(f, _draft(op="diff", tag="CR"), t, None)
+    assert out == "derivation_inconsistent"
+
+
+async def test_bound_takes_a_stray_field_without_a_retry():
+    from doc_intel.mapping.derived import tables
+    from doc_intel.mapping.engine import _bound
+
+    llm = FakeLLM(_amount(op="sum", group_by="Description"))
+    out = await _bound(
+        llm, _named("total_deposits", "Total Deposits"), tables([_stmt_hit()]), None, ("sum", "CR")
+    )
+    assert not isinstance(out, str) and out[1].op == "sum" and out[1].group_by is None
+    assert len(llm.calls) == 1

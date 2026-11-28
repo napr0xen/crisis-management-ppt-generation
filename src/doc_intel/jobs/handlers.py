@@ -86,7 +86,9 @@ def make_handlers(
                 doc = await repo.get_document(session, ctx, document_id)
                 if doc.role == "template":  # template text must never be evidence (data-model.md)
                     return {}
-                await repo.update_document(session, ctx, document_id, status="parsing")
+                await repo.update_document(
+                    session, ctx, document_id, status="parsing", quality=None
+                )
             await set_progress(sessionmaker, ctx, job.id, {"stage": "parsing"})
             # File I/O in threads: the worker shares its event loop with the API.
             data = await asyncio.to_thread(read, doc.storage_key)
@@ -119,7 +121,9 @@ def make_handlers(
                 done = start + len(batch)
                 await set_progress(sessionmaker, ctx, job.id, {**progress, "done": done})
             async with sessionmaker.begin() as session:
-                await repo.update_document(session, ctx, document_id, status="indexed", **counts)
+                await repo.update_document(
+                    session, ctx, document_id, status="indexed", quality=result["quality"], **counts
+                )
             return result
         except Exception:
             if await document_exists(ctx, document_id):
@@ -339,6 +343,12 @@ def make_failure_hooks(sessionmaker: Sessionmaker) -> dict[str, OnFailed]:
                     uuid.UUID(job.payload["document_id"]),
                     status="failed",
                     error_code=code,
+                    # the assessment that raised NoText; any other code stays NULL
+                    **(
+                        {"quality": {"status": "failed", "warnings": ["no_text"]}}
+                        if code == "no_text"
+                        else {}
+                    ),
                 )
             except NotFound:
                 pass  # deleted meanwhile: nothing to mark

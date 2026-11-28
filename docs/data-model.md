@@ -52,6 +52,7 @@ Constraints and indexes: `UNIQUE (id, user_id)` (target of the composite FKs); `
 | `page_count` | int NULL | |
 | `chunk_count` | int NULL | |
 | `error_code` | text NULL | machine code only, no document text |
+| `quality` | jsonb NULL | `{status, warnings}` from the parse-quality check (codes only, no document text); NULL until parsed, cleared when a (re-)ingest starts; rows parsed before Phase 34 stay NULL |
 | `created_at`, `updated_at` | timestamptz | |
 
 Constraints and indexes:

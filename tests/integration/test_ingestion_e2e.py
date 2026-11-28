@@ -102,6 +102,7 @@ async def test_upload_is_parsed_and_chunked(
     assert job.result["page_count"] == page_count
     assert job.result["chunk_count"] == doc.chunk_count
     assert job.result["quality"]["status"] in ("success", "needs_review")
+    assert doc.quality == job.result["quality"]
     assert doc.chunk_count and doc.chunk_count > 0
     assert doc.page_count == page_count
     assert doc.status == "indexed"
@@ -143,6 +144,25 @@ async def test_a_document_with_no_text_fails_instead_of_indexing_empty(
     doc, job = await _rows(migrated_db, user_a, project, up["document_id"], up["job_id"])
     assert (job.status, job.error_code, job.attempts) == ("failed", "no_text", 1)
     assert (doc.status, doc.error_code) == ("failed", "no_text")
+    assert doc.quality == {"status": "failed", "warnings": ["no_text"]}
+
+
+async def test_degraded_parse_is_flagged_on_the_document(client, migrated_db, user_a, project):
+    up = _upload(client, user_a, project, "thin.pdf", sources.low_text_pdf())
+    assert (
+        client.get(
+            f"/v1/projects/{project}/documents/{up['document_id']}", headers=headers(user_a)
+        ).json()["quality"]
+        is None
+    )  # not parsed yet
+    await _process(migrated_db)
+    doc, _ = await _rows(migrated_db, user_a, project, up["document_id"], up["job_id"])
+    expected = {"status": "needs_review", "warnings": ["empty_pages", "low_text"]}
+    assert (doc.status, doc.quality) == ("indexed", expected)
+    got = client.get(
+        f"/v1/projects/{project}/documents/{up['document_id']}", headers=headers(user_a)
+    )
+    assert got.json()["quality"] == expected
 
 
 @pytest.mark.slow  # real Ollama qwen3-embedding via the app lifespan

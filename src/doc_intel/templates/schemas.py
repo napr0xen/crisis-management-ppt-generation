@@ -101,8 +101,9 @@ SLOT_NUMBER = re.compile(r"_(\d{1,3})(?:_[a-z][a-z0-9]*)?$")
 _UNSIGNED_OPS = ("count", "group_count", "lookup")  # no numeric column to take the sign of
 
 
-class Derivation(_Strict):
-    """An aggregate over one source table's rows (ADR-018), computed by code, never by the LLM."""
+class DerivationDraft(_Strict):
+    """The binder's raw reply shape: fields only, checked for consistency after code fixes the op
+    (`Derivation`)."""
 
     op: Literal[
         "sum",
@@ -131,6 +132,10 @@ class Derivation(_Strict):
     pick: str | None = None
     filter: Literal["non_null", "positive", "negative"] | None = None  # rows kept by `column`
     exclude_rows: list[str] = []  # row ids left out (printed total rows)
+
+
+class Derivation(DerivationDraft):
+    """An aggregate over one source table's rows (ADR-018), computed by code, never by the LLM."""
 
     @model_validator(mode="after")
     def _consistent(self) -> "Derivation":

@@ -361,6 +361,35 @@ async def test_failed_ingest_warns_and_continues(client, session, user_a, monkey
     assert doc_id  # the stream ended instead of waiting forever
 
 
+async def test_needs_review_ingest_warns_by_filename(
+    client, session, user_a, monkeypatch, fast_poll
+):
+    send_file(client, user_a, name="thin.txt", data=TXT)
+    quality = {"status": "needs_review", "warnings": ["low_text", "ragged_table"]}
+    await session.execute(
+        update(Job)
+        .where(Job.user_id == user_a)
+        .values(status="succeeded", result={"quality": quality})
+    )
+    await session.commit()
+    set_intent(monkeypatch, Intent(intent="chitchat"))
+    _, frames = chat(client, user_a, files=[("f1", "thin.txt")])
+    deltas = [d["content"] for e, d in frames if e == "delta"]
+    assert any("thin.txt" in c and "low text, ragged table" in c for c in deltas)
+
+
+async def test_indexed_needs_review_document_warns_once(
+    client, session, user_a, monkeypatch, fast_poll
+):
+    doc_id = send_file(client, user_a, name="thin.txt", data=TXT).json()["document_id"]
+    quality = {"status": "needs_review", "warnings": ["low_text"]}
+    await force_doc(session, user_a, uuid.UUID(doc_id), status="indexed", quality=quality)
+    set_intent(monkeypatch, Intent(intent="chitchat"))
+    _, frames = chat(client, user_a, files=[("f1", "thin.txt")])
+    deltas = [d["content"] for e, d in frames if e == "delta"]
+    assert len([c for c in deltas if "thin.txt" in c and "low text" in c]) == 1
+
+
 # ------------------------------------------- flows that wait on jobs (worker runs concurrently)
 
 

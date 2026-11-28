@@ -11,6 +11,7 @@ from doc_intel.core.errors import UpstreamUnavailable
 from doc_intel.core.tenancy import Tenant, TenantContext
 from doc_intel.db import repo
 from doc_intel.db.session import Session
+from doc_intel.ingestion.schemas import Quality
 from doc_intel.ingestion.upload import parsed_key, upload_key, validate_upload
 
 router = APIRouter(prefix="/projects/{project_id}/documents")
@@ -29,6 +30,7 @@ class DocumentOut(BaseModel):
     page_count: int | None
     chunk_count: int | None
     error_code: str | None
+    quality: Quality | None
     created_at: datetime
 
 
@@ -68,6 +70,7 @@ async def store_upload(
             existing.id,
             status="uploaded",
             error_code=None,
+            quality=None,
             page_count=None,
             chunk_count=None,
         )

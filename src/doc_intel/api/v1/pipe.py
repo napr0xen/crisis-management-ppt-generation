@@ -223,6 +223,11 @@ async def _stream(request: Request, ctx: TenantContext, body: PipeChatIn) -> Asy
     yield sse("done", out)
 
 
+def _review_note(filename: str, quality: dict) -> str:
+    codes = ", ".join(w.replace("_", " ") for w in quality["warnings"])
+    return f"{md(filename)} was read with warnings ({codes}), so check the values taken from it."
+
+
 async def _flow(
     request: Request,
     ctx: TenantContext,
@@ -260,9 +265,15 @@ async def _flow(
             yield frame
         if box[0] is not None and box[0].status == "failed":
             deltas.append(f"I could not read {md(doc.filename)}, so I skipped it.")
+        elif box[0] is not None and box[0].status == "succeeded":
+            quality = (box[0].result or {}).get("quality") or {}
+            if quality.get("status") == "needs_review":
+                deltas.append(_review_note(doc.filename, quality))
     for doc in referenced:
         if doc.status == "failed":
             deltas.append(f"I could not read {md(doc.filename)}, so I skipped it.")
+        elif (doc.quality or {}).get("status") == "needs_review":
+            deltas.append(_review_note(doc.filename, doc.quality))
 
     if body.library_template_id or body.template_document_id:
         if body.library_template_id:

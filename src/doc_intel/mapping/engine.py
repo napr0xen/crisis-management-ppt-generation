@@ -108,7 +108,13 @@ from doc_intel.templates.ir_builder import (
 from doc_intel.templates.ir_builder import (
     _names as _slot_names,
 )
-from doc_intel.templates.schemas import SLOT_NUMBER, Constraints, Derivation, IRField
+from doc_intel.templates.schemas import (
+    SLOT_NUMBER,
+    Constraints,
+    Derivation,
+    DerivationDraft,
+    IRField,
+)
 
 log = structlog.get_logger()
 
@@ -758,30 +764,34 @@ async def _categorized(llm: LLMClient, field: IRField, table: Table) -> Table | 
 
 def _with_intent(
     field: IRField,
-    bound: Derivation,
+    bound: DerivationDraft,
     table: Table,
     intent: Intent | None,
 ) -> Derivation | str:
     """The binding with the op and tag the slot's names fix (`derivation_intent`, or the series'
     `intent`): the binder names the table, code fixes what the slot means and finds the headers
     (`resolve_columns`). A tag needs a CR/DR-tagged column (separate money in / money out columns
-    have none). A failure code when the result is no valid derivation."""
+    have none). Fields the final op does not use are cleared, then the draft is checked; a failure
+    code when the result is no valid derivation."""
     op, tag = intent or (bound.op, None)
     tag = tag or (bound.tag if op != "diff" else None)  # no stated direction: the binder's tag
     resolved = resolve_columns(table, bound.model_copy(update={"op": op}), tag)
-    if isinstance(resolved, str) or intent is None:
+    if isinstance(resolved, str):
         return resolved
     bound = resolved
-    if tag and not tagged_column(table, bound.column):
-        # no CR/DR cells: only a filter or a column named for the direction keeps the tag's
-        # meaning, else the sum would mix both directions
-        if not (bound.where or _direction((bound.column,)) == tag):
-            return "intent_mismatch"
-        tag = None
-    if op == "group_sum" and tag is None and both_tags(table, bound.column):
-        # shortcut: a breakdown that names no direction groups the money out (a spending
-        # breakdown), upgrade when a template asks for an untagged income breakdown.
-        tag = "DR"
+    if intent is not None:
+        if tag and not tagged_column(table, bound.column):
+            # no CR/DR cells: only a filter or a column named for the direction keeps the tag's
+            # meaning, else the sum would mix both directions
+            if not (bound.where or _direction((bound.column,)) == tag):
+                return "intent_mismatch"
+            tag = None
+        if op == "group_sum" and tag is None and both_tags(table, bound.column):
+            # shortcut: a breakdown that names no direction groups the money out (a spending
+            # breakdown), upgrade when a template asks for an untagged income breakdown.
+            tag = "DR"
+    else:
+        tag = bound.tag  # no intent: the binder's own tag, as resolve_columns returned it
     spec = bound.model_dump() | {"op": op, "tag": tag, "rank": None}
     picking = ("top", "argmax", "argmin", "lookup")
     for name, only in (
@@ -798,7 +808,7 @@ def _with_intent(
     try:
         return Derivation.model_validate(spec)
     except ValidationError:
-        return "intent_mismatch"
+        return "derivation_inconsistent"
 
 
 def _row_evidence(table: Table, cited: tuple[Any, ...]) -> list[Evidence] | None:

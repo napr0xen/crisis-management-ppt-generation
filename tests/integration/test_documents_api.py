@@ -23,6 +23,7 @@ DOCUMENT_KEYS = {
     "page_count",
     "chunk_count",
     "error_code",
+    "quality",
     "created_at",
 }
 JOB_KEYS = {

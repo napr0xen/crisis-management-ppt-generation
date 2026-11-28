@@ -51,9 +51,12 @@ Messages never contain document text.
   "id": "uuid", "project_id": "uuid", "role": "source", "filename": "ops_report.pdf",
   "mime_type": "application/pdf", "size_bytes": 482113, "sha256": "…",
   "status": "indexed", "page_count": 12, "chunk_count": 41, "error_code": null,
+  "quality": {"status": "needs_review", "warnings": ["low_text"]},
   "created_at": "2026-11-18T21:00:00Z"
 }
 ```
+
+`quality` is the parse-quality assessment (`status`: `success`, `needs_review`, `failed`; `warnings`: codes only, never document text), or `null` while the document is not yet parsed and for documents parsed before Phase 34. A failed `no_text` document carries `{"status": "failed", "warnings": ["no_text"]}`.
 
 `Job`:
 

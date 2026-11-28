@@ -10,7 +10,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from doc_intel.mapping.verifier import MIN_QUOTE_CHARS
-from doc_intel.templates.schemas import Derivation
+from doc_intel.templates.schemas import DerivationDraft
 
 FieldStatus = Literal["populated", "partial", "missing", "conflict"]
 MissingReason = Literal[
@@ -238,4 +238,4 @@ class LLMDerivation(_Strict):
     table: str = ""  # the label shown in the prompt, e.g. "t1"
     feasible: bool = True
     reason: str = Field("", max_length=300)  # model text: never logged
-    derivation: Derivation | None = None
+    derivation: DerivationDraft | None = None

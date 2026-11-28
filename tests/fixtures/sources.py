@@ -65,6 +65,11 @@ def text_pdf() -> bytes:
     )
 
 
+def low_text_pdf() -> bytes:
+    """Two pages with a handful of characters: parses, but trips the low_text check."""
+    return _pdf([_lines([(12, 700, "Flood report")]), _lines([(12, 700, "Page two")])])
+
+
 def scanned_pdf() -> bytes:
     img = Image.new("RGB", (1240, 1754), "white")
     draw = ImageDraw.Draw(img)
