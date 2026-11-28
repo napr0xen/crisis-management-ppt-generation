@@ -104,7 +104,8 @@ def make_handlers(
                 storage.put_bytes, key, parsed.model_dump_json().encode(), overwrite=True
             )
             total = len(chunks)
-            result = {"page_count": parsed.page_count, "chunk_count": total}
+            counts = {"page_count": parsed.page_count, "chunk_count": total}
+            result = {**counts, "quality": parsed.quality.model_dump()}
             progress = {"stage": "embedding", "total": total}
             await set_progress(sessionmaker, ctx, job.id, {**progress, "done": 0})
             await vector_store.ensure_collection()  # Qdrant may have been down at app startup
@@ -118,7 +119,7 @@ def make_handlers(
                 done = start + len(batch)
                 await set_progress(sessionmaker, ctx, job.id, {**progress, "done": done})
             async with sessionmaker.begin() as session:
-                await repo.update_document(session, ctx, document_id, status="indexed", **result)
+                await repo.update_document(session, ctx, document_id, status="indexed", **counts)
             return result
         except Exception:
             if await document_exists(ctx, document_id):

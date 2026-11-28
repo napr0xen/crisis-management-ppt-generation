@@ -5,7 +5,7 @@ from collections import defaultdict
 from functools import cache
 from io import BytesIO
 
-from docling.datamodel.base_models import DocumentStream, InputFormat
+from docling.datamodel.base_models import ConversionStatus, DocumentStream, InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.types.doc import (
@@ -26,7 +26,7 @@ from doc_intel.ingestion.phrases import (
     is_page_number,
     is_strong_amount,
 )
-from doc_intel.ingestion.schemas import ParsedDocument, ParsedElement
+from doc_intel.ingestion.schemas import ParsedDocument, ParsedElement, Quality
 
 
 @cache
@@ -505,10 +505,14 @@ def _parse(data: bytes, ext: str) -> ParsedDocument:
     if pdf:
         # a confirmed element is a copy: ids of unchanged ones (headings) stay valid
         elements = pair_kv(confirm_bands(elements, bands), headings, _page_cells(result))
+    partial = result.status != ConversionStatus.SUCCESS
     return ParsedDocument(
         # join first: it needs every copy of a running header to see that it is running
         elements=drop_repeated(join_split_tables(elements)),
         page_count=doc.num_pages() if ext != "docx" else None,
+        quality=Quality(status="needs_review", warnings=["partial_conversion"])
+        if partial
+        else None,
     )
 
 

@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from docling.datamodel.base_models import ConversionStatus
 from docling_core.types.doc import (
     BoundingBox,
     ContentLayer,
@@ -17,6 +18,7 @@ from docling_core.types.doc import (
 from docling_core.types.doc.page import BoundingRectangle, TextCell
 
 from doc_intel.ingestion import docling_parser
+from doc_intel.ingestion.quality import assess
 
 
 def _cell(text, r, c, rs=1, cs=1, header=None):
@@ -94,7 +96,7 @@ def _cells(specs):
 
 @pytest.fixture
 def parse(monkeypatch):
-    def run(items, pages=4, cells=()):
+    def run(items, pages=4, cells=(), status=ConversionStatus.SUCCESS, full=False):
         doc = SimpleNamespace(
             # like Docling: page headers/footers (furniture) only when asked for
             iterate_items=lambda included_content_layers=frozenset({ContentLayer.BODY}): [
@@ -110,10 +112,11 @@ def parse(monkeypatch):
                 layout=SimpleNamespace(clusters=[SimpleNamespace(cells=_cells(cells))])
             ),
         )
-        result = SimpleNamespace(document=doc, pages=[page])
+        result = SimpleNamespace(document=doc, pages=[page], status=status)
         fake = SimpleNamespace(convert=lambda stream, max_num_pages: result)
         monkeypatch.setattr(docling_parser, "_converter", lambda: fake)
-        return docling_parser.parse_pdf(b"x").elements
+        parsed = docling_parser.parse_pdf(b"x")
+        return parsed if full else parsed.elements
 
     return run
 
@@ -491,3 +494,19 @@ def test_banner_table_without_column_header_flags_keeps_its_caption_and_one_head
     (table,) = parse([_table(cells, 3, 2, 4)])
     assert table.caption == "Closing statement"
     assert table.rows == [["", ""], *body]
+
+
+def test_partial_conversion_needs_review(parse):
+    parsed = parse(
+        [_text("Some prose here", 1)], status=ConversionStatus.PARTIAL_SUCCESS, full=True
+    )
+    assert parsed.quality.warnings == ["partial_conversion"]
+    q = assess(parsed, "pdf")
+    assert (q.status, "partial_conversion" in q.warnings) == ("needs_review", True)
+
+
+def test_joined_table_keeps_empty_cell_in_its_column(parse):
+    first = _simple(["Item", "Note", "Qty"], [["a", "n", "1"]], 1)
+    second = _simple(["Item", "Note", "Qty"], [["b", "", "2"]], 2)
+    (table,) = parse([first, second])
+    assert table.rows[2] == ["b", "", "2"]

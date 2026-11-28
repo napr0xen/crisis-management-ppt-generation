@@ -16,7 +16,7 @@ from doc_intel.db.models import Job
 from doc_intel.db.session import make_engine
 from doc_intel.embeddings.schemas import Embedding, SparseVector
 from doc_intel.ingestion.chunker import embed_text
-from doc_intel.ingestion.schemas import ChunkPayload, ParsedDocument
+from doc_intel.ingestion.schemas import ChunkPayload, ParsedDocument, Quality
 from doc_intel.ingestion.upload import parsed_key
 from doc_intel.jobs import handlers as handlers_mod
 from doc_intel.jobs.handlers import make_failure_hooks, make_handlers
@@ -143,7 +143,11 @@ async def test_chunks_are_embedded_and_indexed(sm, ctx, upload, monkeypatch):
     assert job.status == "succeeded"
     assert doc.status == "indexed"
     assert doc.chunk_count and doc.chunk_count > 0
-    assert job.result == {"page_count": doc.page_count, "chunk_count": doc.chunk_count}
+    assert job.result == {
+        "page_count": doc.page_count,
+        "chunk_count": doc.chunk_count,
+        "quality": {"status": "success", "warnings": []},
+    }
 
     # Stale points go first, then the fresh ones, all for this tenant and document.
     assert [c[0] for c in store.calls] == ["delete", "upsert"]
@@ -166,7 +170,9 @@ async def test_chunks_are_embedded_and_indexed(sm, ctx, upload, monkeypatch):
 async def test_document_without_chunks_is_indexed_empty(sm, ctx, upload, monkeypatch):
     document_id, job_id = upload
     monkeypatch.setattr(
-        handlers_mod, "parse_and_chunk", lambda *a, **k: (ParsedDocument(elements=[]), [])
+        handlers_mod,
+        "parse_and_chunk",
+        lambda *a, **k: (ParsedDocument(elements=[], quality=Quality(status="success")), []),
     )
     store, embedder = FakeVectorStore(), FakeEmbedder()
     await _process(sm, store, embedder)
@@ -245,7 +251,9 @@ async def test_large_documents_are_embedded_and_upserted_in_batches(sm, ctx, upl
         for i in range(5)
     ]
     monkeypatch.setattr(
-        handlers_mod, "parse_and_chunk", lambda *a, **k: (ParsedDocument(elements=[]), chunks)
+        handlers_mod,
+        "parse_and_chunk",
+        lambda *a, **k: (ParsedDocument(elements=[], quality=Quality(status="success")), chunks),
     )
     monkeypatch.setattr(handlers_mod, "INDEX_BATCH", 2)
     store, embedder = FakeVectorStore(), FakeEmbedder()

@@ -72,7 +72,7 @@ Every upload starts as `role = 'source'` and is indexed. Marking a document as a
 | `payload` | jsonb NOT NULL | input ids, e.g. `{"document_id": "…"}` |
 | `progress` | jsonb NOT NULL DEFAULT `'{}'` | `{"stage": "embedding", "done": 12, "total": 40}`; `extract_template`: `{"stage": "ir", "done": i, "total": n, "part": "slide 3"}` (`part` absent for docx); `run_mapping`: `{"stage": "mapping", "done": i, "total": n, "field": "<field_id>"}` (`field` = the field now running) |
 | `result` | jsonb NULL | output ids, e.g. `{"template_id": "…"}` |
-| `error_code` | text NULL | the failing exception's `code` (e.g. `parse_error`), `internal` otherwise, `interrupted` if the backend restarted during the last attempt; `ir_invalid` (TemplateIR still invalid after its retry); `validation_error` (template over a limit, see [system-design.md § 4](system-design.md#4-anchormap)) |
+| `error_code` | text NULL | the failing exception's `code` (e.g. `parse_error`; `no_text`: the parse has no text, Phase 33), `internal` otherwise, `interrupted` if the backend restarted during the last attempt; `ir_invalid` (TemplateIR still invalid after its retry); `validation_error` (template over a limit, see [system-design.md § 4](system-design.md#4-anchormap)) |
 | `error_message` | text NULL | safe text only, no document content |
 | `attempts` | int NOT NULL DEFAULT 0 | the worker fails a job once `attempts` reaches 3 (constant `MAX_JOB_ATTEMPTS` in `jobs/worker.py`), or after the first attempt for an error marked `retry = False` (e.g. `parse_error`, `ir_invalid`, an LLM reply invalid twice) |
 | `locked_at` | timestamptz NULL | set when claimed |
@@ -84,7 +84,7 @@ Payload/result per kind:
 
 | `kind` | `payload` | `result` |
 |---|---|---|
-| `ingest_document` | `{document_id}` | `{chunk_count, page_count}` |
+| `ingest_document` | `{document_id}` | `{chunk_count, page_count, quality}`; `quality` = `{status, warnings}` (Phase 33, see Parsed document) |
 | `extract_template` | `{document_id}` | `{template_id, template_ir_id, ir_version}` |
 | `run_mapping` | `{mapping_run_id}` | `{mapping_run_id, artifact_id}` (`artifact_id` is `null` only if the run failed or vanished) |
 | `render_artifact` | `{mapping_run_id}` | `{artifact_id}` |
@@ -252,7 +252,9 @@ PostgreSQL, Qdrant, and Open WebUI data live in Docker **named volumes** (`pgdat
 
 ### Parsed document (`parsed/{document_id}.json`)
 
-`ParsedDocument = {elements: [ParsedElement], page_count: int | null}`, elements in reading order (`ingestion/schemas.py`).
+`ParsedDocument = {elements: [ParsedElement], page_count: int | null, quality: Quality | null}`, elements in reading order (`ingestion/schemas.py`).
+
+`Quality = {status: success | needs_review | failed, warnings: [code]}` (Phase 33, `ingestion/quality.assess`, set before chunking; null in a file parsed before). Warning codes, in this order: `no_text` (no text and no non-blank table cell: `failed`, the document fails with `no_text` and is never chunked), `partial_conversion` (Docling's conversion status was not `SUCCESS`), `empty_pages` (PDF: a page 1..`page_count` with no element), `low_text` (PDF: under `MIN_CHARS_PER_PAGE` = 50 characters a page), `ragged_table` (a table row with a cell count other than its header's), `garbled_text` (U+FFFD, control characters or UTF-8-as-Latin-1 sequences over `GARBLED_RATIO` = 1% of the characters). Any warning but `no_text` gives `needs_review`: the document is still indexed and the warnings are in the `ingest_document` job result.
 
 | `ParsedElement` key | Type | Meaning |
 |---|---|---|

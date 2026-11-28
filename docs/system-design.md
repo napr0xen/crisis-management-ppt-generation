@@ -55,6 +55,8 @@ Layout pass (Phase 27, PDF only, from Docling `prov[0].bbox` and the page height
 - **Headerless tables** (Phase 31, PDF): a table with no banner and no cell Docling flags `column_header` gets an all-empty header row, so a key/value block keeps row 0 as data.
 - **Cross-page join:** it runs before running headers/footers are dropped (it needs their copies on every page) and records each row's page in `row_pages`; the next-page rule above also merges across intervening `footer` elements, `header` elements that are running (same text as a header on another page) or page-number lines, and text or `kv` carry-forward lines (`Balance brought forward`, `Saldo anterior`, `Continued on next page`, …); body text between, a one-off header (`Account 222`), a different `caption`, or an all-empty header row still blocks the join.
 
+   **Quality check** (Phase 33, `ingestion/quality.assess`, in `parse_and_chunk` before chunking): sets `ParsedDocument.quality` (`success` / `needs_review` / `failed` plus warning codes, see [data-model.md](data-model.md#parsed-document-parseddocument_idjson)) and logs `parse_quality` (`status`, `warnings`, `ext`; never text). `failed` (`no_text`: no text and no non-blank table cell) raises `NoText`, so the document fails with `no_text` instead of ending `indexed` with 0 chunks; `needs_review` is indexed and its warnings go in the job result. Docling's conversion status is read: anything but `SUCCESS` adds `partial_conversion`.
+
 3. Write the parser output to `parsed/{document_id}.json` with `overwrite=True`, so a retry after a crash can rewrite it.
    Headings (Docling section headers/titles, Markdown `#` lines) set `section_heading` **and** are emitted as text, because the layout model sometimes labels body text as a header.
 4. **Chunker** (`chunker.py`):
@@ -65,7 +67,7 @@ Layout pass (Phase 27, PDF only, from Docling `prov[0].bbox` and the page height
    - Phase 27: `footer` elements are not chunked (boilerplate such as deposit-guarantee notices stays out of evidence; it remains in the parsed JSON); consecutive `kv` elements under one heading are packed as `Label: value` lines into `text` chunks, so the verifier's substring check needs no change; a table chunk's `section_heading` is its `caption` when it has one; each `TableRow` gets `row_role` (`carry_forward` / `total` by exact phrase, a multi-word phrase may be followed by more words; `total` only when every other non-empty cell is an amount; else `data`). Derived aggregations (`mapping/derived.py` `_kept`) skip non-`data` rows, so `Fees` + `Total charged` sums once.
 5. Delete the document's existing points (a retry may yield fewer chunks). Then, 256 chunks at a time (`INDEX_BATCH` in `jobs/handlers.py`, so only one batch of vectors is in memory), embed (dense from Ollama `qwen3-embedding` on raw chunk text, 32 texts per request; sparse BM25 locally), upsert into `doc_chunks`, and set `progress = {"stage": "embedding", "done", "total"}`. Finally set `status = 'indexed'` with `page_count` and `chunk_count`. File reads and writes run in `asyncio.to_thread`, because the worker shares the API's event loop. A document deleted meanwhile has its points and parsed JSON removed, and the job ends without retrying.
 
-Any failure sets `status = 'failed'` and `error_code` (e.g. `parse_error`, `ocr_error`, `embed_error`). No document text is logged.
+Any failure sets `status = 'failed'` and `error_code` (e.g. `parse_error`, `no_text`, `ocr_error`, `embed_error`). No document text is logged.
 
 ## 3. Retrieval (shared by Q&A and mapping)
 

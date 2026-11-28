@@ -32,6 +32,15 @@ class ParsedElement(BaseModel):
     row_pages: list[int] | None = None  # joined tables only: page of each row in `rows[1:]`
 
 
+class Quality(BaseModel):
+    """Parse-quality verdict; warnings are reason codes only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success", "needs_review", "failed"]
+    warnings: list[str] = []
+
+
 class ParsedDocument(BaseModel):
     """Parser output, stored as `parsed/{document_id}.json`."""
 
@@ -39,6 +48,7 @@ class ParsedDocument(BaseModel):
 
     elements: list[ParsedElement]
     page_count: int | None = None
+    quality: Quality | None = None  # None: parsed before quality checks existed
 
 
 class TableRow(BaseModel):

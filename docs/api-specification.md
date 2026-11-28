@@ -66,6 +66,8 @@ Messages never contain document text.
 }
 ```
 
+A finished `ingest_document` job's `result` is `{"chunk_count": 41, "page_count": 12, "quality": {"status": "needs_review", "warnings": ["empty_pages"]}}` (`quality.status`: `success`, `needs_review`; a parse with no text fails the job and the document with `error_code` `no_text`; codes in [data-model.md](data-model.md#parsed-document-parseddocument_idjson)).
+
 `Artifact`:
 
 ```json

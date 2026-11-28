@@ -3,11 +3,13 @@
 import uuid
 from functools import cache
 
+import structlog
 from tokenizers import Tokenizer
 
 from doc_intel.ingestion.chunker import chunk
 from doc_intel.ingestion.docling_parser import parse_docx, parse_pdf, parse_pptx
 from doc_intel.ingestion.native_parsers import parse_csv, parse_md, parse_txt, parse_xlsx
+from doc_intel.ingestion.quality import assess
 from doc_intel.ingestion.schemas import ChunkPayload, ParsedDocument, Parser
 
 PARSERS: dict[str, Parser] = {
@@ -24,6 +26,13 @@ PARSERS: dict[str, Parser] = {
 class ParseError(Exception):
     code = "parse_error"
     retry = False  # the same bytes fail the same way
+
+
+class NoText(ParseError):
+    code = "no_text"
+
+
+log = structlog.get_logger()
 
 
 @cache
@@ -50,6 +59,12 @@ def parse_and_chunk(
     except Exception as exc:
         # The parser's message may quote file content; only the code travels on.
         raise ParseError() from exc
+    parsed = parsed.model_copy(update={"quality": assess(parsed, ext)})
+    log.info(
+        "parse_quality", status=parsed.quality.status, warnings=parsed.quality.warnings, ext=ext
+    )
+    if parsed.quality.status == "failed":
+        raise NoText()
     chunks = chunk(
         parsed,
         document_id=document_id,

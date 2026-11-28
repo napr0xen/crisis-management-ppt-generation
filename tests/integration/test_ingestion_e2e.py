@@ -99,7 +99,9 @@ async def test_upload_is_parsed_and_chunked(
     doc, job = await _rows(migrated_db, user_a, project, up["document_id"], up["job_id"])
 
     assert job.status == "succeeded"
-    assert job.result == {"page_count": page_count, "chunk_count": doc.chunk_count}
+    assert job.result["page_count"] == page_count
+    assert job.result["chunk_count"] == doc.chunk_count
+    assert job.result["quality"]["status"] in ("success", "needs_review")
     assert doc.chunk_count and doc.chunk_count > 0
     assert doc.page_count == page_count
     assert doc.status == "indexed"
@@ -130,6 +132,17 @@ async def test_unparseable_file_fails_document_at_once(client, migrated_db, user
     doc, job = await _rows(migrated_db, user_a, project, up["document_id"], up["job_id"])
     assert (job.status, job.error_code, job.attempts) == ("failed", "parse_error", 1)
     assert (doc.status, doc.error_code) == ("failed", "parse_error")
+
+
+async def test_a_document_with_no_text_fails_instead_of_indexing_empty(
+    client, migrated_db, user_a, project
+):
+    # Phase 33: a parse with no text used to end `indexed` with 0 chunks and no signal
+    up = _upload(client, user_a, project, "blank.txt", b"   \n\n  \n")
+    await _process(migrated_db, rounds=1)
+    doc, job = await _rows(migrated_db, user_a, project, up["document_id"], up["job_id"])
+    assert (job.status, job.error_code, job.attempts) == ("failed", "no_text", 1)
+    assert (doc.status, doc.error_code) == ("failed", "no_text")
 
 
 @pytest.mark.slow  # real Ollama qwen3-embedding via the app lifespan
