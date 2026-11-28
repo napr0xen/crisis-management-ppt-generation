@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import time
 import unicodedata
@@ -24,6 +25,7 @@ from doc_intel.llm.gateway import (
     LLMInvalidOutput,
     complete_json,
     prompt_tokens,
+    reply_tokens,
 )
 from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.derived import (
@@ -1488,6 +1490,43 @@ def _flat(group: list[list[IRField]]) -> list[IRField]:
     return [f for row in group for f in row]
 
 
+async def _batched_records(
+    llm: LLMClient,
+    group: list[list[IRField]],
+    hits: list[Hit],
+    other_headings: Sequence[str],
+    think_budget: int | None,
+    notes: list[str] | None,
+) -> LLMRecords:
+    """`extract_records` for the whole group, or, when its slots exceed `slot_cap()`, for
+    consecutive even batches of rows with global `n`, merged in order before verification."""
+    total, cap = sum(len(row) for row in group), slot_cap()
+    if total <= cap:
+        return await extract_records(llm, group, hits, other_headings, think_budget, notes)
+    # shortcut: a row with more slots than the cap stays whole, upgrade when a template has one
+    per = max(1, cap // max(len(row) for row in group))
+    k = math.ceil(len(group) / per)
+    size = math.ceil(len(group) / k)
+    log.info("group_batched", rows=len(group), slots=total, batches=k)
+    merged = LLMRecords(records=[], not_found=True)
+    for i in range(0, len(group), size):
+        # shortcut: one bad batch fails the whole group, upgrade to per-batch llm_error if it
+        # shows in Gate 2
+        part = await extract_records(
+            llm,
+            group[i : i + size],
+            hits,
+            other_headings,
+            think_budget,
+            notes,
+            start=i + 1,
+            think=len(group) >= 2,
+        )
+        merged.records += [r for r in part.records if i < r.n <= i + size]
+        merged.not_found = merged.not_found and part.not_found
+    return merged
+
+
 async def _group_pass(
     llm: LLMClient,
     group: list[list[IRField]],
@@ -1520,7 +1559,7 @@ async def _group_pass(
             if first.expected_type == "chart":
                 return {first.field_id: _chart_result(first, hits, rows, document_ids)}
             return {first.field_id: _table_result(first, hits, rows, document_ids, rejected)}
-        records = await extract_records(llm, group, hits, other_headings, think_budget, retry)
+        records = await _batched_records(llm, group, hits, other_headings, think_budget, retry)
         # shortcut: a list or grid is checked only beside sibling headings, add the check for a
         # lone heading when direction slips show up there; a keyed card (one row) is checked too.
         if other_headings and (len(group) == 1 or not _keyed(group)):
@@ -1627,10 +1666,14 @@ async def _own_rows[R: (LLMRow, LLMRecord)](
     if not has_letter(context) or not rows:
         return rows
     items = [(r.cells(), " ... ".join(e.quote for e in _evidence(hits, r.quotes))) for r in rows]
-    try:
-        keep = await check_rows(llm, context or "", others, items)
-    except LLMInvalidOutput:
-        return rows
+    cap = slot_cap()  # a row costs about one slot of the window (quote + cells)
+    size = math.ceil(len(items) / math.ceil(len(items) / cap))
+    keep: list[bool] = []
+    for i in range(0, len(items), size):
+        try:
+            keep += await check_rows(llm, context or "", others, items[i : i + size])
+        except LLMInvalidOutput:
+            keep += [True] * len(items[i : i + size])
     return [r for r, k in zip(rows, keep, strict=True) if k]
 
 
@@ -2145,6 +2188,20 @@ def _batch_tokens() -> int:
     return min(s.retrieval_context_tokens, prompt_tokens(s.llm_num_ctx) - PROMPT_OVERHEAD_TOKENS)
 
 
+# Per slot, measured on the finance template (Phase 35): ~90 tokens of spec in the prompt and up
+# to ~180 of reply (value, quotes, JSON keys).
+SLOT_SPEC_TOKENS, SLOT_REPLY_TOKENS = 90, 180
+
+
+def slot_cap() -> int:
+    """Slots one batch or records call holds at LLM_NUM_CTX: the window left after the chunks
+    and the fixed prompt, and the reply cap (7 at 8192, 22 at 16384, 45 at 32768)."""
+    s = get_settings()
+    left = s.llm_num_ctx - _batch_tokens() - PROMPT_OVERHEAD_TOKENS
+    reply = reply_tokens(s.llm_num_ctx, think=False)
+    return max(1, min(left // (SLOT_SPEC_TOKENS + SLOT_REPLY_TOKENS), reply // SLOT_REPLY_TOKENS))
+
+
 BATCH_FIELD_HITS = 4  # ranked hits per slot of a batch (the 2 neighbor chunks each had before)
 
 
@@ -2288,7 +2345,8 @@ async def _map_fields(
     on_field: Callable[[int, str], Awaitable[None]] | None = None,
 ) -> dict[str, FieldMappingResult]:
     """Map a whole IR: one call per row group, one per unit's loose fields (at most
-    MAX_BATCH_SLOTS, `map_batch`), one per lone loose field and per fact shared across slides.
+    min(MAX_BATCH_SLOTS, `slot_cap()`), `map_batch`), one per lone loose field and per fact
+    shared across slides.
     `on_field(done, field_id)` runs before each unit with its first field, and
     `on_field(done, "")` after it. A group or batch is mapped at its first field in the IR."""
     # a derived slot is mapped alone by `map_field`: never in a group, a batch or a shared fact
@@ -2308,10 +2366,11 @@ async def _map_fields(
         ):
             table = m[1] if (m := _CELL.match(f.anchor_id)) else None
             loose.setdefault((_unit(f), table), []).append(f)
+    size = min(MAX_BATCH_SLOTS, slot_cap())
     batches = {
         chunk[0].field_id: chunk
         for unit in loose.values()
-        for chunk in (unit[i : i + MAX_BATCH_SLOTS] for i in range(0, len(unit), MAX_BATCH_SLOTS))
+        for chunk in (unit[i : i + size] for i in range(0, len(unit), size))
     }
     opening = _unit(fields[0]) if fields else None
     results: dict[str, FieldMappingResult] = {}

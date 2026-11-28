@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     max_upload_mb: int = 100
     chunk_max_tokens: int = 512
+    # PDF characters (element text plus table cells) per page under which a parse gets low_text
+    parse_min_chars_per_page: int = Field(default=50, ge=0)
+    # share of characters matching the garble pattern above which a parse gets garbled_text
+    parse_garbled_ratio: float = Field(default=0.01, ge=0, le=1)
     embedding_base_url: str = "http://localhost:11434"  # Ollama
     embedding_model: str = "qwen3-embedding:0.6b"
     embedding_dimensions: int = 1024  # sent to Ollama (Matryoshka); must match the collection

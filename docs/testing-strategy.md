@@ -26,7 +26,7 @@ pytest markers (declared in `pyproject.toml`): `integration`, `llm` (needs Ollam
 | `uv run pytest -m llm tests/eval` | phases 4, 6, 10 exit; before release |
 | `uv run pytest --cov=doc_intel --cov-report=term-missing -m "not llm"` | phase exits; target ≥ 80% |
 
-`TEST_RUN_ID=<id>` gives a parallel pytest run its own test database (`doc_intel_test_<id>`) and Qdrant collection (`doc_chunks_test_<id>`).
+`TEST_RUN_ID=<id>` gives a parallel pytest run its own test database (`doc_intel_test_<id>`) and Qdrant collection (`doc_chunks_test_<id>`). Without it, runs share the database, the collection and the job queue, so a second concurrent run waits for the first (a session-wide file lock) instead of wiping its state.
 
 **Test doubles.**
 - `FakeLLM` implements the `LLMClient` protocol and returns scripted JSON, so mapping and routing logic is deterministic in unit and integration tests.

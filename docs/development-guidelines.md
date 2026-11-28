@@ -110,6 +110,8 @@ Rules for code under `src/doc_intel/`. Module responsibilities: [system-design.m
 | `RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | |
 | `CHUNK_MAX_TOKENS` | `512` | |
 | `MAX_UPLOAD_MB` | `100` | |
+| `PARSE_MIN_CHARS_PER_PAGE` | `50` | PDF characters (element text plus table cells) per page under which a parse gets `low_text` |
+| `PARSE_GARBLED_RATIO` | `0.01` | Share of characters matching the garble pattern above which a parse gets `garbled_text` |
 | `JOB_CONCURRENCY` | `1` | `0` disables the in-process worker (tests set it, then drive jobs with `run_one`); max 1 on 24 GB |
 | `MISSING_MARKER` | `[MISSING: {label}]` | |
 | `CONFLICT_MARKER` | `[CONFLICT: See Chat Summary]` | |

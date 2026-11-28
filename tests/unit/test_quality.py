@@ -2,6 +2,7 @@ import uuid
 
 import pytest
 
+from doc_intel.core.config import get_settings
 from doc_intel.ingestion.pipeline import NoText, ParseError, parse_and_chunk
 from doc_intel.ingestion.quality import assess
 from doc_intel.ingestion.schemas import ParsedDocument, ParsedElement, Quality
@@ -135,3 +136,65 @@ def test_parsed_document_carries_quality():
         tokenizer_model="Qwen/Qwen3-Embedding-0.6B",
     )
     assert parsed.quality == Quality(status="success") and chunks
+
+
+@pytest.fixture
+def env(monkeypatch):
+    def set_(**kv):
+        for k, v in kv.items():
+            monkeypatch.setenv(k, v)
+        get_settings.cache_clear()
+
+    yield set_
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+def _pdf_warnings(chars):
+    return assess(doc(text("a" * chars, page=1), pages=1), "pdf").warnings
+
+
+@pytest.mark.parametrize(("chars", "warnings"), [(50, []), (49, ["low_text"])])
+def test_low_text_boundary(chars, warnings):
+    assert _pdf_warnings(chars) == warnings
+
+
+def test_cover_page_passes():
+    cover = "Crisis Response Annual Review 2026 Prepared for the Executive Board " * 6
+    q = assess(doc(text(cover, page=1), pages=1), "pdf")
+    assert (q.status, q.warnings) == ("success", [])
+
+
+def test_numbers_only_table_page_passes():
+    cells = ["1,234.56", "-12%", "$4.5m", "2026-03-04"]
+    rows = [["Q1", "Q2", "Q3", "Q4"]] + [cells] * 10
+    q = assess(doc(table(rows, page=1), pages=1), "pdf")
+    assert (q.status, q.warnings) == ("success", [])
+
+
+@pytest.mark.parametrize(("bad", "warnings"), [(10, []), (11, ["garbled_text"])])
+def test_garbled_boundary(bad, warnings):
+    parsed = doc(text("a" * (1000 - bad) + "�" * bad))
+    assert assess(parsed, "txt").warnings == warnings
+
+
+def test_scan_like_pdf_needs_review():
+    q = assess(doc(text("Inv 12", page=1), text("Tot 9", page=3), pages=3), "pdf")
+    assert (q.status, q.warnings) == ("needs_review", ["empty_pages", "low_text"])
+
+
+def test_mojibake_is_garbled():
+    q = assess(doc(text("CafÃ© itâ€™s " * 10 + "�" * 5)), "txt")
+    assert q.warnings == ["garbled_text"]
+
+
+def test_min_chars_env_override(env):
+    env(PARSE_MIN_CHARS_PER_PAGE="10")
+    assert _pdf_warnings(49) == []
+
+
+def test_garbled_ratio_env_override(env):
+    parsed = doc(text("a" * 980 + "�" * 20))
+    assert assess(parsed, "txt").warnings == ["garbled_text"]
+    env(PARSE_GARBLED_RATIO="0.05")
+    assert assess(parsed, "txt").warnings == []

@@ -5,8 +5,10 @@ Unit tests need no services. Integration/security tests that touch the DB use a 
 """
 
 import atexit
+import fcntl
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -72,6 +74,23 @@ atexit.register(shutil.rmtree, os.environ["STORAGE_ROOT"], ignore_errors=True)
 # save uploads, point the setting at their own tmp dir.
 os.environ["TEMPLATES_DIR"] = str(Path(tempfile.mkdtemp(prefix="doc_intel_test_tpl_")) / "absent")
 atexit.register(shutil.rmtree, Path(os.environ["TEMPLATES_DIR"]).parent, ignore_errors=True)
+
+_RUN_LOCK = None
+
+
+def pytest_sessionstart(session):
+    # same-named runs share DB, collection and job queue: serialize them so one can't wipe the other
+    global _RUN_LOCK
+    _RUN_LOCK = open(Path(tempfile.gettempdir()) / f"{TEST_DB_NAME}.lock", "w")
+    try:
+        fcntl.flock(_RUN_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(
+            f"waiting for another pytest run on {TEST_DB_NAME} (set TEST_RUN_ID for parallel)",
+            file=sys.stderr,
+        )
+        fcntl.flock(_RUN_LOCK, fcntl.LOCK_EX)
+
 
 AUTH = {"Authorization": f"Bearer {PIPE_SECRET}"}
 

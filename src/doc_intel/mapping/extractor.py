@@ -258,7 +258,9 @@ def _slot_spec(field: IRField) -> dict[str, Any]:
     return spec
 
 
-def _records_spec(group: list[list[IRField]], other_headings: Sequence[str] = ()) -> dict[str, Any]:
+def _records_spec(
+    group: list[list[IRField]], other_headings: Sequence[str] = (), start: int = 1
+) -> dict[str, Any]:
     """One record per slot row. A record's context is the first of its fields' contexts with a
     letter; equal contexts (and lists, whose slots share one heading) are sent once on top."""
     rows = [list(map(bounded_field, row)) for row in group]
@@ -266,7 +268,7 @@ def _records_spec(group: list[list[IRField]], other_headings: Sequence[str] = ()
     is_list = all(len(row) == 1 for row in group)
     keyed = len(set(contexts)) > 1 and not is_list
     records = []
-    for n, (row, context) in enumerate(zip(rows, contexts, strict=True), start=1):
+    for n, (row, context) in enumerate(zip(rows, contexts, strict=True), start=start):
         record: dict[str, Any] = {"n": n, "slots": [_slot_spec(f) for f in row]}
         records.append({**record, "context": context} if keyed and context else record)
     top = None if keyed else next((c for c in contexts if c), None)
@@ -309,22 +311,31 @@ async def extract_records(
     other_headings: Sequence[str] = (),
     think_budget: int | None = None,
     notes: list[str] | None = None,
+    start: int = 1,
+    think: bool | None = None,
 ) -> LLMRecords:
     """One schema-constrained call for a slot group (tiles, grids, lists); `hits` verify it.
-    `think_budget` makes it an escalated call, as in `extract`."""
-    spec = json.dumps(_records_spec(group, other_headings), ensure_ascii=False)
+    `think_budget` makes it an escalated call, as in `extract`. A batch of a bigger group passes
+    its first record number `start` and the whole group's `think`."""
+    spec = json.dumps(_records_spec(group, other_headings, start), ensure_ascii=False)
     sources = "\n\n".join(format_hit(h) for h in hits)
     messages = [
         {"role": "system", "content": load_prompt("slot_records")},
         {"role": "user", "content": f"Records:\n{spec}\n\nChunks:\n\n{sources}"},
     ]
+    if start > 1:  # a later batch names its range; the first batch and a single pass are unchanged
+        last = start + len(group) - 1
+        messages[1]["content"] += (
+            f"\n\nOnly records n={start} to {last} are asked here: record n is the n-th record "
+            f"in source order, so skip the first {start - 1}."
+        )
     _with_notes(messages, notes)
     # several rows are several entities to tell apart: that is where reasoning pays
-    think = len(group) >= 2 or think_budget is not None
+    think = (len(group) >= 2 if think is None else think) or think_budget is not None
     records = await complete_json(llm, messages, LLMRecords, think=think, think_budget=think_budget)
     for record in records.records:
-        if 1 <= record.n <= len(group):
-            labels = [bounded_field(f).label for f in group[record.n - 1]]
+        if start <= record.n < start + len(group):
+            labels = [bounded_field(f).label for f in group[record.n - start]]
             record.value = _by_label(record.value, labels)
     return records
 
