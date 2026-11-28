@@ -4,12 +4,14 @@ import json
 
 import httpx
 import pytest
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
+from structlog.testing import capture_logs
 
 from doc_intel.core.config import Settings, get_settings
 from doc_intel.llm.gateway import (
     REPLY_TOKENS,
     RETRY_ECHO_CHARS,
+    WIDE_REPLY_TOKENS,
     LLMError,
     LLMInvalidOutput,
     OllamaClient,
@@ -102,7 +104,7 @@ async def test_openai_compat_sends_bearer_key_and_json_schema_response_format():
         "model": "gpt-x",
         "messages": with_schema(MESSAGES, SCHEMA),
         "temperature": 0,
-        "max_tokens": 4096,
+        "max_tokens": WIDE_REPLY_TOKENS,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "output", "schema": SCHEMA},
@@ -270,6 +272,31 @@ async def test_complete_json_fails_after_two_invalid_replies():
     assert len(llm.calls) == 2
 
 
+async def test_an_invalid_reply_logs_error_paths_and_types_never_values():
+    llm = FakeLLM('{"answer": ["secret value"]}', '{"answer": ["secret value"]}')
+    with capture_logs() as logs, pytest.raises(LLMInvalidOutput):
+        await complete_json(llm, MESSAGES, Out)
+    invalid = [e for e in logs if e["event"] == "llm_reply_invalid"]
+    assert [e["errors"] for e in invalid] == [["answer: string_type"]] * 2
+    assert "secret" not in str(logs)
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str
+
+
+async def test_an_invented_key_is_not_logged():
+    # an extra key's name is model-written and can be a copied quote
+    reply = '{"answer": "x", "secret quote": 1}'
+    with capture_logs() as logs, pytest.raises(LLMInvalidOutput):
+        await complete_json(FakeLLM(reply, reply), MESSAGES, _Strict)
+    assert next(e["errors"] for e in logs if e["event"] == "llm_reply_invalid") == [
+        "(reply): extra_forbidden"
+    ]
+    assert "secret" not in str(logs)
+
+
 def test_make_llm_client_picks_the_provider():
     base = {"_env_file": None, "pipe_shared_secret": "x" * 32, "signing_secret": "y" * 32}
     http = httpx.AsyncClient()
@@ -290,7 +317,7 @@ async def test_default_settings_send_a_32k_window_with_thinking_off():
     body = json.loads(requests[0].content)
     assert body["think"] is False
     assert body["options"]["num_ctx"] == 32768
-    assert body["options"]["num_predict"] == REPLY_TOKENS
+    assert body["options"]["num_predict"] == WIDE_REPLY_TOKENS
 
 
 def test_window_and_thinking_come_from_env(monkeypatch):
@@ -303,7 +330,9 @@ def test_window_and_thinking_come_from_env(monkeypatch):
 @pytest.mark.parametrize(
     "num_ctx, think, num_predict",
     [
-        (32768, False, REPLY_TOKENS),  # no reasoning: the degenerate-loop cap, as at 8k
+        (32768, False, WIDE_REPLY_TOKENS),  # no reasoning: a 40-anchor IR batch reply fits
+        (16384, False, REPLY_TOKENS),  # the degenerate-loop cap below a 32k window
+        (8192, False, REPLY_TOKENS),
         (32768, True, 32768 - 16384),  # reasoning + reply get all the prompt leaves
         (16384, True, 16384 - 8192),
         (8192, True, 4096),  # a small window never gives the reply less than half
@@ -366,6 +395,17 @@ async def test_openai_compat_json_is_extracted_from_fences_and_prose(reply):
     http = _scripted([reply], requests)
     assert await complete_json(_openai(http), MESSAGES, Out) == Out(answer="x")
     assert len(requests) == 1
+
+
+async def test_a_broken_reply_is_never_read_as_one_of_its_nested_objects():
+    # Phase 32: a reply broken mid-way was read as its first field object, so the retry was told
+    # "fields: missing" instead of invalid JSON
+    broken = '{"answer": "x", "inner": {"answer": "y"}, "cut'
+    with capture_logs() as logs, pytest.raises(LLMInvalidOutput):
+        await complete_json(_openai(_scripted([broken, broken], [])), MESSAGES, Out)
+    assert next(e["errors"] for e in logs if e["event"] == "llm_reply_invalid") == [
+        "(reply): json_invalid"
+    ]
 
 
 async def test_openai_compat_puts_the_schema_in_the_prompt_without_touching_the_caller_messages():
@@ -446,7 +486,7 @@ async def test_bounded_think_within_budget_streams_once_and_returns_the_answer()
     body = json.loads(req.content)
     assert body["stream"] is True and body["thinking_budget"] == 3
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
-    assert body["max_tokens"] == 4096 + 3
+    assert body["max_tokens"] == WIDE_REPLY_TOKENS + 3
 
 
 async def test_bounded_think_without_template_kwargs_sends_neither_field():
@@ -478,7 +518,7 @@ async def test_bounded_think_overrun_makes_exactly_one_non_thinking_second_pass(
     second = json.loads(requests[1].content)
     assert "stream" not in second and "thinking_budget" not in second
     assert second["chat_template_kwargs"] == {"enable_thinking": False}
-    assert second["max_tokens"] == 4096
+    assert second["max_tokens"] == WIDE_REPLY_TOKENS
     last = second["messages"][-1]["content"]
     assert "Your reasoning so far (cut at the thinking budget):\nr0 r1 r2 r3 " in last
     assert "Now reply with only the answer." in last
@@ -524,7 +564,7 @@ async def test_openai_compat_escalation_bounds_thinking_without_hybrid():
     body = json.loads(requests[0].content)
     assert body["stream"] is True and body["thinking_budget"] == 2048
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
-    assert body["max_tokens"] == 4096 + 2048  # the reply cap is never eaten by reasoning
+    assert body["max_tokens"] == WIDE_REPLY_TOKENS + 2048  # reasoning never eats the reply cap
 
 
 async def test_complete_json_passes_the_think_budget_and_defaults_to_fast():

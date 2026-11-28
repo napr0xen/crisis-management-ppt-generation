@@ -252,6 +252,19 @@ async def test_build_ir_raises_after_second_invalid():
     assert len(llm.calls) == 2
 
 
+async def test_an_out_of_set_slot_type_hint_is_rederived_not_fatal():
+    # Phase 32: on a chart slide the IR model wrote slot_type "chart" (its expected_type) twice
+    # at temperature 0, so the template failed to build; code fixes the hint anyway.
+    amap = AnchorMap(format="pptx", anchors=[_anchor("ch", "chart"), _anchor("t", tokens=["[x]"])])
+    chart = _field("c", "ch", "fill_chart").model_dump() | {"expected_type": "chart"}
+    text = _field("t", "t", "replace_token", token="[x]").model_dump()
+    reply = json.dumps({"fields": [chart | {"slot_type": "chart"}, text | {"slot_type": "text"}]})
+    llm = FakeLLM(reply)
+    ir = await build_ir(llm, amap, TID)
+    assert len(llm.calls) == 1
+    assert {f.field_id: f.slot_type for f in ir.fields} == {"c": None, "t": "free_text"}
+
+
 async def test_build_ir_propagates_llm_error():
     with pytest.raises(LLMError):
         await build_ir(FakeLLM("no", "no"), AMAP, TID)
@@ -818,6 +831,20 @@ async def test_an_empty_table_the_llm_skipped_gets_a_fill_table_rows_field(name)
     assert [f.write_mode for f in ir.fields] == ["fill_table_rows"]
 
 
+async def test_an_empty_table_filled_cell_by_cell_becomes_one_fill_table_rows_field():
+    # Phase 32: the IR model wrote a fill_cell per cell of an empty 5x6 supplier table; mapped
+    # cell by cell 25 of 30 came back missing, where one fill_table_rows field filled 5 rows
+    fmt, table, _, headers, n = EMPTY_TABLES["pptx"]
+    cells = _grid(table, headers, n)
+    body = [a for a in cells if a.table.row]
+    llm = FakeLLM(_reply(*[_field(f"c{i}", a.anchor_id, "fill_cell") for i, a in enumerate(body)]))
+    ir = await build_ir(llm, AnchorMap(format=fmt, anchors=cells), TID)
+    assert [(f.write_mode, f.anchor_id) for f in ir.fields] == [
+        ("fill_table_rows", f"{table}:r1c0")
+    ]
+    assert ir.fields[0].constraints.columns == headers
+
+
 @pytest.mark.parametrize("name", EMPTY_TABLES)
 async def test_a_used_static_or_headerless_table_gets_no_extra_field(name):
     fmt, table, para, headers, n = EMPTY_TABLES[name]
@@ -1113,7 +1140,7 @@ def test_derived_mode_and_hidden_derivation():
     from doc_intel.templates.ir_builder import LLMIRField
     from doc_intel.templates.schemas import IRField
 
-    assert _version() == 10
+    assert _version() == 11
     assert "derived" in LLMIRField.model_json_schema()["properties"]["mode"]["enum"]
     assert "derivation" not in IRField.model_json_schema()["properties"]
     assert "derivation" not in LLMIRField.model_json_schema()["properties"]

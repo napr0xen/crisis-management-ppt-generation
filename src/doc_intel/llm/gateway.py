@@ -23,6 +23,9 @@ Messages = list[dict[str, str]]
 _THINK = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL)
 RETRY_ECHO_CHARS = 1500  # a failed reply is echoed truncated, so a retry never outgrows num_ctx
 REPLY_TOKENS = 4096  # every reply fits; the cap stops a degenerate JSON/whitespace loop early
+# from a 32k window: a 40-anchor IR batch (~130 tokens a field) fits (Phase 32: one cell field per
+# cell of an empty 5x6 table ran past 4096 and was cut off); prompt + reply + think budget fit
+WIDE_REPLY_TOKENS = 8192
 # shortcut: ir_builder and Q&A stay sized for the 8k floor, upgrade if they need the big window.
 
 
@@ -35,7 +38,7 @@ def reply_tokens(num_ctx: int, think: bool) -> int:
     """Reply cap. Uncapped, a degenerate JSON/whitespace loop runs until the timeout. Reasoning
     counts against the same cap, so with thinking on the reply gets all the window the prompt
     leaves, else a long reasoning cuts the JSON off."""
-    cap = min(num_ctx // 2, REPLY_TOKENS)
+    cap = WIDE_REPLY_TOKENS if num_ctx >= 4 * WIDE_REPLY_TOKENS else min(num_ctx // 2, REPLY_TOKENS)
     return max(cap, num_ctx - prompt_tokens(num_ctx)) if think else cap
 
 
@@ -67,10 +70,12 @@ _DECODER = json.JSONDecoder()
 
 
 def extract_json(text: str) -> str:
-    """The first JSON object in a reply wrapped in markdown fences or prose; the text unchanged
-    when it holds none (validation then fails and names the problem)."""
+    """The first top-level JSON object in a reply wrapped in markdown fences or prose; the text
+    unchanged when it holds none (validation then fails and names the problem)."""
     text = strip_think(text)
     for start in (i for i, ch in enumerate(text) if ch == "{"):
+        if text.count("{", 0, start) > text.count("}", 0, start):
+            continue  # inside an earlier object that did not parse: a fragment, never the reply
         try:
             obj, end = _DECODER.raw_decode(text, start)
         except ValueError:
@@ -344,6 +349,17 @@ async def complete_json[M: BaseModel](
         try:
             return model.model_validate_json(reply)
         except ValidationError as exc:
+            errors = exc.errors(include_url=False, include_input=False)[:MAX_RETRY_ERRORS]
+            # schema paths and error types only: the inputs, and an invented key's name, can be
+            # document text (shortcut: a dict-keyed reply model would log its keys, none exists)
+            paths = [e["loc"][:-1] if e["type"] == "extra_forbidden" else e["loc"] for e in errors]
+            log.warning(
+                "llm_reply_invalid",
+                errors=[
+                    f"{'.'.join(map(str, p)) or '(reply)'}: {e['type']}"
+                    for p, e in zip(paths, errors, strict=True)
+                ],
+            )
             # Rebuilt from the original messages: failed attempts never stack up.
             attempt = [
                 *messages,

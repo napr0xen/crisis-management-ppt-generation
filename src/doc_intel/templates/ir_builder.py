@@ -10,10 +10,10 @@ import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from itertools import groupby
-from typing import Literal
+from typing import Literal, get_args
 
 import structlog
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from doc_intel.core.errors import IRInvalid
 from doc_intel.llm.gateway import RETRY_ECHO_CHARS, LLMClient, Messages, complete_json
@@ -34,7 +34,7 @@ from doc_intel.templates.schemas import (
 
 log = structlog.get_logger()
 
-IR_BUILDER_VERSION = 10  # bump when build_ir output changes, so library templates are re-extracted
+IR_BUILDER_VERSION = 11  # bump when build_ir output changes, so library templates are re-extracted
 
 # Logged ids must be structural: xlsx ids hold the sheet name, sdt ids the control's tag, and an
 # unknown anchor_id is free LLM text; anything else in quotes is logged as '?'.
@@ -51,7 +51,10 @@ def _loggable(errors: list[str]) -> list[str]:
 
 _TEXT_CUT = 200
 # A batch prompt stays <= ~3.5k tokens (12,000 JSON chars), so it, the system prompt and a
-# num_ctx//2 reply fit LLM_NUM_CTX=8192; the anchor cap also bounds the reply's field count.
+# num_ctx//2 reply fit LLM_NUM_CTX=8192; the anchor cap also bounds the reply's field count
+# (~130 tokens a field: 40 fit the 8192-token reply of a 32k window).
+# shortcut: at an 8k or 16k window the 4096-token reply holds ~30 fields, so a slide of 30+
+# cell fields is cut off and fails; cap batches by fields if those windows are used.
 MAX_BATCH_ANCHORS = 40
 MAX_BATCH_CHARS = 12_000
 _FRAME_CHARS = 40  # '{"format": "pptx", "anchors": []}' around the items
@@ -183,6 +186,13 @@ class LLMIRField(IRField):
         "(computed in code, not written)."
     )
 
+    @field_validator("slot_type", mode="before")
+    @classmethod
+    def _hint_only(cls, v: object) -> object:
+        # a hint `slot_type()` re-derives in build_ir: an out-of-set value (Qwen3 wrote "chart",
+        # the expected_type, twice at temperature 0) must not fail the whole slide's reply
+        return v if v in get_args(SlotType) else None
+
 
 class BatchDraft(IRDraft):
     """One batch's reply: a slide of finished text has no fields, so none are forced."""
@@ -272,6 +282,19 @@ def _label_grids(amap: AnchorMap) -> set[str]:
     return grids
 
 
+def _row_tables(amap: AnchorMap) -> set[str]:
+    """Native tables whose header row names every column and whose body is empty: one list of
+    records, filled by one `fill_table_rows` field (`_empty_tables`), never cell by cell."""
+    found = set()
+    for table, cells in _cells_of(amap).items():
+        headers = [cells[rc].text for rc in cells if rc[0] == 0]
+        body = [a for rc, a in cells.items() if rc[0] > 0]
+        if (1, 0) in cells and headers and all(map(has_letter, headers)):
+            if not any(a.text.strip() for a in body):
+                found.add(table)
+    return found
+
+
 def _token_key(token: str) -> str:
     return " ".join(token.strip("[]{}<> \t\r\n").split()).casefold()
 
@@ -305,6 +328,12 @@ def _repair(draft: BatchDraft, amap: AnchorMap) -> BatchDraft:
     """Fix or drop model slips that are safe: removing a field never fabricates one."""
     anchors = {a.anchor_id: a for a in amap.anchors}
     grids = _label_grids(amap)
+    rows: dict[str, set[int]] = {}  # body rows each empty records table is filled cell by cell on
+    for f in draft.fields:
+        a = anchors.get(f.anchor_id)
+        if f.write_mode == "fill_cell" and a and a.table and a.table.row:
+            rows.setdefault(_table_of(f.anchor_id), set()).add(a.table.row)
+    row_tables = {t for t in _row_tables(amap) if len(rows.get(t, ())) > 1}
     kept: list[IRField] = []
     seen: set[tuple[str, str, str | None]] = set()
     changed = False
@@ -316,6 +345,8 @@ def _repair(draft: BatchDraft, amap: AnchorMap) -> BatchDraft:
             continue
         if f.write_mode == "fill_table_rows" and _table_of(f.anchor_id) in grids:
             continue
+        if f.write_mode == "fill_cell" and _table_of(f.anchor_id) in row_tables:
+            continue  # records cell by cell: `_empty_tables` adds one fill_table_rows field
         if a and f.write_mode == "replace_token" and not a.tokens and not a.is_placeholder:
             continue
         if f.write_mode == "replace_token" and _is_picture(f.constraints.token):
@@ -426,15 +457,13 @@ def _empty_tables(amap: AnchorMap, fields: list[IRField], used: set[str]) -> lis
     # shortcut: a table meant to be filled by hand (a sign-off grid) also gets a field and a
     # missing marker when the sources state no rows; add an IR-edit opt-out if users hit it.
     touched = {_table_of(f.anchor_id) for f in fields}
+    row_tables = _row_tables(amap)
     added = []
     for table, cells in _cells_of(amap).items():
+        if table in touched or table not in row_tables:
+            continue
         headers = [" ".join(cells[rc].text.split()) for rc in sorted(cells) if rc[0] == 0]
-        body = [a for rc, a in cells.items() if rc[0] > 0]
-        first = cells.get((1, 0))
-        if table in touched or first is None or not headers or not all(map(has_letter, headers)):
-            continue
-        if any(a.text.strip() for a in body):
-            continue
+        first = cells[(1, 0)]
         n = 1
         while f"table_rows_{n}" in used:
             n += 1
