@@ -588,3 +588,41 @@ async def test_grids_are_not_shared_but_loose_facts_still_are_and_progress_is_in
         (6, "h1_0"),
         (10, ""),
     ]
+
+
+# ---- Phase 37: one source line never anchors two records ----------------------------------------
+async def test_two_records_anchored_on_one_source_line_are_both_partial():
+    fields, hit, _, _ = _setup("cells")
+    copied = _seq([(ROSTER_ROWS[0], [(hit, ROSTER[0])]), (ROSTER_ROWS[0], [(hit, ROSTER[0])])])
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(copied))
+    first, second = (
+        {results[f.field_id].status for f in fields if f.anchor_id.endswith(f"r{r}c{c}")}
+        for r in (1, 2)
+        for c in [0]
+    )
+    assert first == second == {"partial"}
+
+
+async def test_records_on_their_own_lines_stay_populated():
+    fields, hit, reply, _ = _setup("cells")
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    assert {r.status for r in results.values()} == {"populated"}
+
+
+async def test_two_records_with_the_same_values_from_two_lines_are_both_partial():
+    fields, _, _, _ = _setup("cells")
+    hit = _hit(f"{ROSTER[0]}\nAgain: Amara Okafor, delivery van, 12 hours.\n{ROSTER[2]}")
+    lines = hit.text.splitlines()
+    reply = _seq(
+        [
+            (ROSTER_ROWS[0], [(hit, lines[0])]),
+            (ROSTER_ROWS[0], [(hit, lines[1])]),
+            (ROSTER_ROWS[2], [(hit, lines[2])]),
+        ]
+    )
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    by_row = {
+        r: {results[f.field_id].status for f in fields if f":r{r}c" in f.anchor_id}
+        for r in (1, 2, 3)
+    }
+    assert by_row == {1: {"partial"}, 2: {"partial"}, 3: {"populated"}}

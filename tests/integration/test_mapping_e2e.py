@@ -106,9 +106,9 @@ async def test_mapping_run_populates_misses_and_conflicts(
     seen: dict[str, list[str]] = {}
     real_map_batch, real_map_field = engine_mod.map_batch, engine_mod.map_field
 
-    async def spy_field(ctx, field, docs, retriever, llm, other_headings=()):
+    async def spy_field(ctx, field, docs, retriever, llm, other_headings=(), **kw):
         seen[field.field_id] = list(other_headings)
-        return await real_map_field(ctx, field, docs, retriever, llm, other_headings)
+        return await real_map_field(ctx, field, docs, retriever, llm, other_headings, **kw)
 
     async def spy(ctx, fields, docs, retriever, llm, siblings, opening=False):
         seen.update({f.field_id: list(siblings[f.field_id]) for f in fields})

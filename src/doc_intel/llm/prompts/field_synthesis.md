@@ -11,4 +11,5 @@ Rules:
 - Respect `constraints.max_items` (number of items) and `constraints.max_chars` (characters of all items together, one per line).
 - Stay within the limits: when `max_chars` is small, write fewer and shorter items and leave details out; never copy whole long sentences.
 - Write in the language of the chunks.
-- If the chunks hold nothing relevant to the field, set `not_found` to true and return an empty `items` list.
+- When the chunks hold only table rows (a statement, a ledger, a register) and no prose, a summary, observation, trend or finding may still be written from what the rows state: the largest or smallest entry, the first and last balance, the dates, the parties or kinds of entry that recur. Each quote is one row line or a span of it. You never compute a figure: no total, difference, average, count or percentage that the rows do not print themselves.
+- If the chunks hold nothing relevant to the field (for example an agenda, a plan or an owner the source never mentions), set `not_found` to true and return an empty `items` list.

@@ -159,6 +159,30 @@ class Derivation(DerivationDraft):
         return self
 
 
+class StatusBand(_Strict):
+    """One band of a template's status key: `meets` the reference, a gap `within` `pct` percent of
+    it, or a gap `beyond` `pct` percent."""
+
+    label: str = Field(min_length=1, max_length=60)
+    test: Literal["meets", "within", "beyond"]
+    pct: float | None = None
+
+
+class StatusRule(_Strict):
+    """A status cell's key (Phase 37): its label is computed from the row's verified `actual`
+    against its `target` cell (field ids), never guessed."""
+
+    target: str
+    actual: str
+    bands: list[StatusBand] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _one_meets(self) -> "StatusRule":
+        if sum(b.test == "meets" for b in self.bands) != 1:
+            raise ValueError("a status rule has exactly one meets band")
+        return self
+
+
 class IRField(_Strict):
     field_id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
     anchor_id: str
@@ -180,6 +204,8 @@ class IRField(_Strict):
     # mode == "derived": the aggregation, from the template or bound at mapping time; the IR
     # builder only classifies the mode
     derivation: SkipJsonSchema[Derivation | None] = None
+    # a status cell under a template status key, set by code in build_ir (Phase 37)
+    status_rule: SkipJsonSchema[StatusRule | None] = None
 
 
 class IRDraft(_Strict):

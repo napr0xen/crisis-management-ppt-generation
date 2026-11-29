@@ -127,3 +127,33 @@ async def test_a_number_free_synthesis_item_needs_half_its_words_in_the_quotes()
     # "visitors" and "dinosaurs" are quoted, "loved" and "overall" are not: 2 of 4 words
     r, _ = await _with_siblings("Visitors loved dinosaurs overall")
     assert (r.status, r.missing_reason) == ("partial", "insufficient_evidence")
+
+
+# ---- Phase 37: grounded synthesis over a table-only source ---------------------------------------
+ROWS = _hit(
+    "| Date | Description | Amount |\n| --- | --- | --- |\n"
+    "| 14 June | Transfer received · Ellhaven | 404.519,32 CR |\n"
+    "| 27 June | Payroll wages 06/2022 | 534.613,48 DR |"
+).model_copy(update={"element_type": "table"})
+R1 = "| 14 June | Transfer received · Ellhaven | 404.519,32 CR |"
+R2 = "| 27 June | Payroll wages 06/2022 | 534.613,48 DR |"
+
+
+def test_the_synthesis_prompt_allows_row_facts_but_never_a_computed_figure():
+    rules = load_prompt("field_synthesis")
+    assert "only table rows" in rules and "never compute" in rules
+
+
+async def test_a_commentary_slot_over_rows_alone_is_written_from_row_quotes():
+    note = "The largest outflow was payroll wages of 534.613,48 on 27 June."
+    llm = FakeLLM(_synth((note, ROWS, R2)))
+    r = await map_field(CTX, _synthesis(), DOCS, FakeRetriever([ROWS]), llm)
+    assert r.status in ("populated", "partial") and r.value == note
+    assert [e.quote for e in r.evidence] == [R2]
+
+
+async def test_a_figure_the_rows_never_print_is_still_rejected():
+    note = "Net movement was 130.094,16 after the payroll."  # computed, printed nowhere
+    llm = FakeLLM(_synth((note, ROWS, R1), (note, ROWS, R2)))
+    r = await map_field(CTX, _synthesis(), DOCS, FakeRetriever([ROWS]), llm)
+    assert (r.status, r.missing_reason) == ("missing", "not_found_by_llm")

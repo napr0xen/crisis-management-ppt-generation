@@ -9,7 +9,7 @@ from uuid import UUID
 
 from doc_intel.embeddings.schemas import Hit
 from doc_intel.ingestion.schemas import TableRow
-from doc_intel.mapping.verifier import _NUMBER, is_amount, normalize
+from doc_intel.mapping.verifier import _NUMBER, canonical_value, is_amount, normalize
 from doc_intel.templates.ir_builder import _direction, _words
 from doc_intel.templates.schemas import Derivation, DerivationDraft, ExpectedType
 
@@ -36,6 +36,7 @@ class Computed:
     # every row used, with its item index (group index for group_sum, else None)
     cited: tuple[tuple[Hit, TableRow, int | None], ...]
     number: Decimal | None = None  # the exact result of a numeric form; None for the list forms
+    loose: bool = False  # a group label is a whole cell, not a delimited category: partial
 
 
 def tables(hits: list[Hit]) -> list[Table]:
@@ -318,18 +319,20 @@ def _amount(table: Table, spec: DerivationDraft, tag: str | None) -> str:
     return "column_ambiguous"
 
 
+# shortcut: a fixed share; upgrade to a per-source calibration if a statement prints fewer
+# categorized rows.
+_SEP_SHARE = 0.75
+
+
 def _sep(table: Table, header: str) -> str | None:
-    """The delimiter every cell of a column of all-distinct values holds (a `category · detail`
-    label column), else None."""
+    """The delimiter of a `category · detail` label column of all-distinct values: held by most
+    cells (`_SEP_SHARE`; a cell without it is its own label, see `_groups`), and the only
+    delimiter that is, so a time ("14:36") in a few cells never decides. Else None."""
     cells = [t for t in _data(table, header) if t.strip()]
-    if len(set(cells)) < len(cells):
+    if not cells or len(set(cells)) < len(cells):
         return None
-    found = [d for d in ("·", ":") if all(d in t for t in cells)]
-    return (
-        found[0]
-        if len(found) == 1 and not any(o in t for t in cells for o in "·:" if o != found[0])
-        else None
-    )
+    found = [d for d in ("·", ":") if sum(d in t for t in cells) >= _SEP_SHARE * len(cells)]
+    return found[0] if len(found) == 1 else None
 
 
 # a header that names the group: a printed summary has one row per category, all distinct
@@ -343,14 +346,24 @@ def _repeats(table: Table, header: str) -> bool:
 
 def _group(table: Table, spec: DerivationDraft) -> str:
     """The group column: the LLM's when it names a header whose values repeat or share a
-    delimiter (`_sep`), else the one non-numeric column whose values repeat; code
-    `group_ambiguous` otherwise (an all-distinct column, unless its header names the group,
-    makes every row its own group)."""
+    delimiter (`_sep`), else the one non-numeric, non-date column whose values repeat (dates
+    repeat but are no category), else the one holding a `category · detail` delimiter (Phase
+    37); code `group_ambiguous` otherwise (an all-distinct column, unless its header names the
+    group, makes every row its own group)."""
     if spec.group_by and (real := _real(table, spec.group_by)):
         grouped = _repeats(table, real) or _sep(table, real) or _GROUP_HEADER & _words((real,))[0]
         return real if grouped else "group_ambiguous"
-    rep = [h for h in table.headers if not _numeric(table, h) and _repeats(table, h)]
-    return rep[0] if len(rep) == 1 else "group_ambiguous"
+    text = [h for h in table.headers if not _numeric(table, h) and not _dated(table, h)]
+    for found in ([h for h in text if _repeats(table, h)], [h for h in text if _sep(table, h)]):
+        if found:
+            return found[0] if len(found) == 1 else "group_ambiguous"
+    return "group_ambiguous"
+
+
+def _dated(table: Table, header: str) -> bool:
+    """Every non-empty data cell is one date: a date column repeats, but is no category."""
+    cells = [t for t in _data(table, header) if t.strip()]
+    return bool(cells) and all(canonical_value(t, "date") is not None for t in cells)
 
 
 def resolve_columns(table: Table, spec: DerivationDraft, tag: str | None) -> DerivationDraft | str:
@@ -511,9 +524,12 @@ def _groups(
     None."""
     sums: dict[str, Decimal] = {}
     members: dict[str, list[tuple[Pair, _Cell | None]]] = defaultdict(list)
+    whole: set[str] = set()  # labels of a delimited column taken from a cell without the delimiter
     for pair, amount, cell in items:
         label = pair[1].cells[spec.group_by or ""]
         if spec.group_sep:
+            if spec.group_sep.strip() not in label:
+                whole.add(label.strip())
             label = label.split(spec.group_sep, 1)[0]
         label = label.strip()
         if not label:
@@ -534,13 +550,13 @@ def _groups(
             return "rank_tied"  # the rank order among equal sums would be arbitrary
         cited = tuple((h, r, None) for (h, r), _ in members[k])
         if kind == "text":
-            return Computed(k, cited)
-        return Computed(fmt(sums[k], [k]), cited, sums[k])
+            return Computed(k, cited, loose=k in whole)
+        return Computed(fmt(sums[k], [k]), cited, sums[k], loose=k in whole)
     ranked = ranked[: spec.top_n]
     amounts = [(k, fmt(sums[k], ranked)) for k in ranked]
     value = [[k, a] for k, a in amounts] if kind == "table" else [f"{k}: {a}" for k, a in amounts]
     cited = tuple((h, r, i) for i, k in enumerate(ranked) for (h, r), _ in members[k])
-    return Computed(value, cited)
+    return Computed(value, cited, loose=bool(whole & set(ranked)))
 
 
 def _take(pair: Pair, spec: Derivation, conv: str | None, expected_type: str) -> Computed | str:

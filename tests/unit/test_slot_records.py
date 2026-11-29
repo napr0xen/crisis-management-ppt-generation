@@ -374,8 +374,10 @@ async def test_requoting_reads_only_cited_chunks_and_needs_two_cells_on_one_line
     hits = [cited, uncited]
     results = await map_fields(CTX, fields, DOCS, FakeRetriever(hits), FakeLLM(reply))
     assert {results[f"c1_{j}"].status for j in range(len(slots))} == {"populated"}
-    # record 2's line is only in a chunk it never cited: nothing is found for it by code
-    assert {results[f"c2_{j}"].status for j in range(len(slots))} == {"missing"}
+    # record 2's line is only in a chunk it never cited: Phase 37 Tier 3 finds that one retrieved
+    # line stating its key and its other cells, and the record is at most partial
+    assert {results[f"c2_{j}"].status for j in range(len(slots))} == {"partial"}
+    assert results["c2_0"].evidence[0].quote == sentences[1]
     # one matching cell is too weak to re-anchor a record (a short value like "980" anywhere)
     hit = _hit("\n".join(sentences))
     one = _records_reply([(3, [rows[2][0], *[""] * (len(slots) - 1)], [(hit, sentences[0])])])
@@ -756,3 +758,153 @@ async def test_a_group_is_mapped_at_its_earliest_field_even_if_its_first_row_com
         CTX, fields, DOCS, FakeRetriever([_hit("x")]), FakeLLM("bad", "worse"), on_field
     )
     assert seen == [(0, "c2_0"), (4, "")]
+
+
+# ---- Phase 37: Tier 3 for records: one retrieved line states the record -------------------------
+@BOTH_TILES
+async def test_a_reformatted_record_quote_is_cited_by_the_one_line_stating_it_and_partial(name):
+    fields, hit, sentences, rows = _setup(name)
+    shown = " | ".join(rows[0])  # the model's own row, not a source line
+    reply = _records_reply([(1, rows[0], [(hit, shown)])])
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    first = [r for k, r in results.items() if k.startswith("c1_")]
+    assert {r.status for r in first} == {"partial"}
+    assert all(r.evidence[0].quote == sentences[0] for r in first)
+
+
+@BOTH_TILES
+async def test_tier3_records_never_accept_an_invented_number(name):
+    fields, hit, _, rows = _setup(name)
+    wrong = [rows[0][0], "4,999", *rows[0][2:]]
+    reply = _records_reply([(1, wrong, [(hit, " | ".join(wrong))])])
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    assert results["c1_1"].status == "missing"
+
+
+async def test_tier3_records_skip_a_key_two_lines_state_equally():
+    fields, _, _, _ = _setup("museum")
+    hit = _hit("Dinosaur Hall welcomed 4,210 visitors.\nDinosaur Hall welcomed 4,210 guests.")
+    row = ["Dinosaur Hall", "4,210"]
+    reply = _records_reply([(1, row, [(hit, "Dinosaur Hall | 4,210")])])
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    assert results["c1_0"].status == "missing" and results["c1_1"].status == "missing"
+
+
+# ---- Phase 37: a derived grid no table answers is mapped from the prose, at most partial ---------
+DIARY = _hit(
+    "Near-term diary:\nTelematics | est. AED 4.6m | target 18 Nov\nHVAC refresh | est. AED 3.2m"
+    " | target 8 Dec"
+)
+INFEASIBLE = json.dumps({"table": "", "feasible": False, "reason": "no table", "derivation": None})
+
+
+class _Tables(FakeRetriever):
+    def __init__(self, hits, tables):
+        super().__init__(hits)
+        self.tables = tables
+
+    async def table_chunks(self, ctx, document_ids):
+        return self.tables
+
+
+def _derived_grid():
+    fields = _tiles([("Award name", "text"), ("Award value", "currency")], cards=2)
+    return [f.model_copy(update={"mode": "derived"}) for f in fields]
+
+
+async def test_a_derived_grid_no_table_can_answer_falls_back_to_verified_prose_records():
+    lines = DIARY.text.splitlines()[1:]
+    records = _records_reply(
+        [
+            (1, ["Telematics", "AED 4.6m"], [(DIARY, lines[0])]),
+            (2, ["HVAC refresh", "AED 3.2m"], [(DIARY, lines[1])]),
+        ]
+    )
+    from tests.unit.test_derived_mapping import _hit as _table_hit
+
+    for tables, binds in (([_table_hit()], [INFEASIBLE] * 4), ([], [])):  # no table answers / none
+        llm = FakeLLM(*binds, records)
+        out = await map_fields(CTX, _derived_grid(), DOCS, _Tables([DIARY], tables), llm)
+        assert (out["c1_0"].value, out["c2_0"].value) == ("Telematics", "HVAC refresh")
+        assert {r.status for r in out.values()} == {"partial"}
+        assert out["c1_1"].evidence[0].quote == lines[0]
+
+
+async def test_a_derived_slot_whose_table_fails_its_computation_never_falls_back():
+    spec = {"op": "sum", "column": "Amount", "where": {"Item": "nothing like it"}}
+    bad = json.dumps({"table": "t1", "feasible": True, "reason": "", "derivation": spec})
+    from tests.unit.test_derived_mapping import _hit as _table_hit
+
+    # an aggregate code understands (a total of deposits): a failed computation is final
+    totals = [
+        f.model_copy(update={"label": f"Total deposits {f.field_id}", "expected_type": "currency"})
+        for f in _derived_grid()
+    ]
+    llm = FakeLLM(*[bad] * 8)
+    out = await map_fields(CTX, totals, DOCS, _Tables([DIARY], [_table_hit()]), llm)
+    assert {r.status for r in out.values()} == {"missing"}
+    assert all(c[0][0]["content"] == load_prompt("derive_bind") for c in llm.calls)
+
+
+async def test_the_prose_fallback_keeps_a_conflict():
+    from doc_intel.mapping.engine import _prose_fallback
+
+    field = _derived_grid()[0]
+    before = {field.field_id: _missing_result(field)}
+    conflict = before[field.field_id].model_copy(update={"status": "conflict"})
+
+    async def fake_group(*a, **k):
+        return {field.field_id: conflict}
+
+    async def fake_field(*a, **k):
+        return conflict
+
+    import doc_intel.mapping.engine as eng
+
+    orig = eng.map_group, eng.map_field
+    eng.map_group, eng.map_field = fake_group, fake_field
+    try:
+        await _prose_fallback(CTX, [field], before, DOCS, _Tables([DIARY], []), FakeLLM(), {})
+    finally:
+        eng.map_group, eng.map_field = orig
+    assert before[field.field_id].status == "conflict"
+
+
+def _missing_result(field):
+    from doc_intel.mapping.engine import _missing
+
+    return _missing(field, "not_found_by_llm", DOCS)
+
+
+class _ByPrompt(FakeLLM):
+    """Binder: infeasible; a records call that asks for names gets `full`, else `dates`."""
+
+    def __init__(self, full, dates):
+        super().__init__()
+        self.full, self.dates = full, dates
+
+    async def complete(self, messages, json_schema=None, think=False, think_budget=None):
+        self.calls.append((list(messages), json_schema))
+        if messages[0]["content"] == load_prompt("derive_bind"):
+            return INFEASIBLE
+        return self.full if "Award name" in messages[1]["content"] else self.dates
+
+
+async def test_the_prose_fallback_takes_a_cards_other_slots_from_the_same_line():
+    base = _tiles([("Award name", "text"), ("Award value", "currency"), ("Due", "text")], cards=2)
+    fields = [f.model_copy(update={"mode": "derived"}) if f.label != "Due" else f for f in base]
+    text = "Telematics | est. AED 4.6m | target 18 Nov\nHVAC refresh | est. AED 3.2m | target 8 Dec"
+    hit = _hit(text)
+    lines = text.splitlines()
+    swapped = _records_reply(
+        [(1, ["8 Dec"], [(hit, lines[1])]), (2, ["18 Nov"], [(hit, lines[0])])]
+    )
+    full = _records_reply(
+        [
+            (1, ["Telematics", "AED 4.6m", "18 Nov"], [(hit, lines[0])]),
+            (2, ["HVAC refresh", "AED 3.2m", "8 Dec"], [(hit, lines[1])]),
+        ]
+    )
+    out = await map_fields(CTX, fields, DOCS, _Tables([hit], []), _ByPrompt(full, swapped))
+    assert (out["c1_0"].value, out["c1_2"].value) == ("Telematics", "18 Nov")
+    assert (out["c2_0"].value, out["c2_2"].value) == ("HVAC refresh", "8 Dec")

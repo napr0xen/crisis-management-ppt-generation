@@ -323,3 +323,66 @@ def test_a_count_and_its_label_stated_in_one_chunk_pass():
 def test_a_count_with_a_magnitude_or_decimal_is_not_a_whole_count(value):
     b = _hit("b")
     assert _rule_note(_count(), value, [_ev(b, f"No. of events {value} so far")])
+
+
+# ---- Phase 37: a slot of the opening unit mapped alone keeps the opening chunks -----------------
+async def test_a_lone_synthesis_slot_of_the_opening_unit_sees_and_cites_the_cover():
+    cover = _hit("Quarterly review prepared for the board of Acme Corp").model_copy(
+        update={"score": 0.0}
+    )
+    retriever = FakeRetriever([_hit(TEXT)])
+    retriever.opening_hits = [cover]
+    item = {
+        "value": "Quarterly review for the board of Acme Corp",
+        "quotes": [{"chunk_id": str(cover.chunk_id), "quote": cover.text}],
+    }
+    llm = FakeLLM(json.dumps({"items": [item], "not_found": False}))
+    field = _slot(1, "Subtitle", slide=1, mode="synthesis")
+    out = await map_fields(CTX, [field], DOCS, retriever, llm)
+    assert str(cover.chunk_id) in llm.calls[0][0][1]["content"]
+    assert out["f1"].status in ("populated", "partial") and out["f1"].evidence
+
+
+async def test_an_invalid_batch_reply_maps_the_opening_slots_alone_with_the_cover():
+    cover = _hit("Prepared by: Acme Corp").model_copy(update={"score": 0.0})
+    retriever = FakeRetriever([_hit(TEXT)])
+    retriever.opening_hits = [cover]
+    single = json.dumps(
+        {
+            "candidates": [
+                {
+                    "value": "Acme Corp",
+                    "quotes": [{"chunk_id": str(cover.chunk_id), "quote": cover.text}],
+                }
+            ],
+            "not_found": False,
+            "incomplete": False,
+        }
+    )
+    llm = FakeLLM("not json", "not json", single, NOT_FOUND)
+    fields = [_slot(1, "Prepared by", slide=1), _slot(2, "Region", slide=1)]
+    out = await map_fields(CTX, fields, DOCS, retriever, llm)
+    assert (out["f1"].status, out["f1"].value) == ("populated", "Acme Corp")
+    assert all(str(cover.chunk_id) in c[0][1]["content"] for c in llm.calls[2:])
+
+
+# ---- Phase 37: a value that restates the slot's own spec is template text, never content --------
+async def test_a_value_restating_the_slots_description_is_rejected():
+    h = _hit("A collection of procurement close-out material for the board.")
+    field = _slot(1, "Agenda description", slide=2)
+    field = field.model_copy(
+        update={"description": "What will be covered in the agenda on Slide 2."}
+    )
+    echo = "What will be covered in the agenda on Slide 2."
+    llm = FakeLLM(_reply(_entry(1, echo, h, "A collection of procurement close-out material")))
+    out = await map_fields(CTX, [field, _slot(2, "Region", slide=2)], DOCS, FakeRetriever([h]), llm)
+    assert out["f1"].status == "missing"
+
+
+async def test_a_verbatim_value_sharing_the_specs_words_is_kept():
+    h = _hit("Agenda: procurement close-out material for the board.")
+    field = _slot(1, "Agenda", slide=2)
+    q = "Agenda: procurement close-out material for the board."
+    llm = FakeLLM(_reply(_entry(1, "Agenda", h, q)))
+    out = await map_fields(CTX, [field, _slot(2, "Region", slide=2)], DOCS, FakeRetriever([h]), llm)
+    assert out["f1"].value == "Agenda"

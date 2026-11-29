@@ -144,10 +144,14 @@ async def test_cr_dr_tagged_single_column(vector_store):
 async def test_unknown_column_fails_closed(vector_store):
     ctx, doc, _, retriever = await ingest(vector_store, HEADERS, EU_ROWS)
     wrong = bind(op="sum", column="Money Sideways")
-    llm = FakeLLM(wrong, wrong)  # the first refusal gets one corrective re-binding
+    # the first refusal gets one corrective re-binding; a bare "total" names no aggregate code
+    # can fix, so the Phase 37 prose fallback then looks for a printed one and finds none
+    nf = json.dumps({"candidates": [], "not_found": True, "incomplete": False})
+    llm = FakeLLM(wrong, wrong, nf, nf)
     r = (await map_fields(ctx, [field("total")], [doc], retriever, llm))["total"]
     assert (r.status, r.value, r.evidence) == ("missing", None, [])
-    assert len(llm.calls) == 2
+    binds = [c for c in llm.calls if "computed from a table" in c[0][0]["content"]]
+    assert len(binds) == 2
 
 
 async def test_printed_total_row_is_excluded_after_one_rebinding(vector_store):

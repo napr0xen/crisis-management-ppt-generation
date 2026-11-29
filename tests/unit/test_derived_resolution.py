@@ -3,6 +3,7 @@ table structure, ranked group_sum series bind once, and ambiguity fails closed."
 
 import json
 
+from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.derived import Computed, compute, resolve_columns
 from doc_intel.mapping.engine import map_fields
 from doc_intel.templates.schemas import Derivation
@@ -111,11 +112,14 @@ async def test_slots_with_the_same_intent_share_one_binding_and_citations():
 
 async def test_a_failed_first_binding_is_reused_without_a_call():
     a, b = _named("total_deposits", "Total Deposits"), _named("total_inflow", "Total Inflow")
-    llm = FakeLLM(json.dumps({"feasible": False}), _bind(column="Transaction amount"))
+    nf = json.dumps({"candidates": [], "not_found": True, "incomplete": False})
+    llm = FakeLLM(json.dumps({"feasible": False}), *[nf] * 4)
     out = await map_fields(CTX, [a, b], [DOC], Retr([_stmt_hit()]), llm)
-    # a failed binding is the intent's too: the second slot makes no call (Phase 30)
+    # a failed binding is the intent's too: the second slot makes no binding call (Phase 30); the
+    # Phase 37 prose fallback then looks for each in the text and finds nothing
     assert (out["total_deposits"].status, out["total_inflow"].status) == ("missing", "missing")
-    assert len(llm.calls) == 1
+    binds = [c for c in llm.calls if c[0][0]["content"] == load_prompt("derive_bind")]
+    assert len(binds) == 1
 
 
 async def test_a_ranked_pair_binds_one_group_sum_once_per_series():
@@ -162,7 +166,9 @@ async def test_ambiguous_grouping_is_missing_in_the_engine():
     reply = _bind(op="group_sum", group_by="Nope")  # a failed binding is not shared: one each
     bad = ("{}", "{}")  # the row sort (Phase 29) replies invalid twice: still missing
     llm = FakeLLM(reply, *bad, reply, *bad)
-    out = await map_fields(CTX, [f, v], [DOC], Retr([_stmt_hit()]), llm)
+    from tests.unit.test_category_fallback import _plain_hit  # no delimiter (Phase 37)
+
+    out = await map_fields(CTX, [f, v], [DOC], Retr([_plain_hit()]), llm)
     assert {r.status for r in out.values()} == {"missing"}
 
 
@@ -239,3 +245,113 @@ async def test_a_series_binding_is_kept_when_its_rank_fails():
     llm = FakeLLM(_bind(op="group_sum", column="x", group_by="description"))
     out = await map_fields(CTX, fields, [DOC], Retr([_stmt_hit()]), llm)
     assert len(llm.calls) == 1 and {r.status for r in out.values()} == {"missing"}
+
+
+# ---- Phase 37: a delimiter most label cells share ------------------------------------------------
+MOSTLY = [  # one row has no category prefix; a time puts a ":" in another
+    {"Detail": "Card · Fennstead 14:36", "Amt": "1,00 DR"},
+    {"Detail": "Card · Quillholm", "Amt": "2,00 DR"},
+    {"Detail": "Rent · Larkhaven", "Amt": "4,00 DR"},
+    {"Detail": "Payroll batch 476375", "Amt": "9,00 DR"},
+    {"Detail": "Rent · Lindmere", "Amt": "1,50 DR"},
+]
+
+
+def test_a_delimiter_in_most_cells_groups_and_a_cell_without_it_is_its_own_label():
+    t = _table(MOSTLY)
+    out = _res(t, op="group_sum", column="Amt", group_by="Detail")
+    assert (out.group_by, out.group_sep) == ("Detail", "·")
+    spec = out.model_copy(update={"tag": "DR"})
+    ranked = [compute(t, spec.model_copy(update={"rank": k}), "text") for k in (1, 2, 3)]
+    assert [r.value for r in ranked] == ["Payroll batch 476375", "Rent", "Card"]
+    # a whole cell is no stated category: its rank is loose (partial), a prefix group is not
+    assert [r.loose for r in ranked] == [True, False, False]
+    assert compute(t, spec.model_copy(update={"rank": 4}), "text") == "rank_out_of_range"
+
+
+def test_a_delimiter_in_few_cells_or_two_delimiters_never_group():
+    few = [{"Detail": d, "Amt": "1,00"} for d in ("a · 1", "b", "c", "d")]
+    assert _res(_table(few), op="group_sum", column="Amt", group_by="Detail") == "group_ambiguous"
+    both = [{"Detail": d, "Amt": "1,00"} for d in ("a · 1: x", "b · 2: y", "c · 3: z")]
+    assert _res(_table(both), op="group_sum", column="Amt", group_by="Detail") == "group_ambiguous"
+
+
+async def test_a_whole_cell_group_label_is_partial_in_the_engine():
+    from tests.unit.test_category_fallback import _grid
+
+    hit = _stmt_hit()  # DR groups: Rent 2000, Card purchase 1683,51, then R03 alone (700)
+    bare = "Utilities Powerco bill"
+    rows = [
+        r.model_copy(update={"cells": r.cells | {"Description": bare}}) if r.id == "T1-R03" else r
+        for r in hit.rows
+    ]
+    hit = hit.model_copy(
+        update={"rows": rows, "text": hit.text.replace("Utilities · Powerco", bare)}
+    )
+    llm = FakeLLM(_bind(op="group_sum", column="Transaction amount", group_by="Description"))
+    out = await map_fields(CTX, _grid(3), [DOC], Retr([hit]), llm)
+    assert len(llm.calls) == 1
+    got = {k: (r.value, r.status) for k, r in out.items()}
+    assert got["category_1"] == ("Rent", "populated")
+    assert got["category_2"] == ("Card purchase", "populated")
+    assert got["category_3"] == (bare, "partial")
+    assert got["category_3_amount"] == (700, "partial")
+
+
+async def test_ranks_past_the_groups_a_series_found_make_no_new_call():
+    """Even a filtered (unshared) series binding: rank 4 of 3 groups ends ranks 4 and up."""
+    from tests.unit.test_category_fallback import _grid
+
+    bind = _bind(
+        op="group_sum",
+        column="Transaction amount",
+        group_by="Description",
+        where={"Balance": "0,00"},
+    )
+    llm = FakeLLM(*[bind] * 10)
+    out = await map_fields(CTX, _grid(5), [DOC], Retr([_stmt_hit()]), llm)
+    assert len(llm.calls) == 7  # 2 slots x ranks 1-3, one rank-4 call finds the end, then none
+    assert [out[f"category_{i}"].value for i in (1, 2, 3)] == ["Rent", "Card purchase", "Utilities"]
+    for i in (4, 5):
+        for k in (f"category_{i}", f"category_{i}_amount"):
+            assert (out[k].status, out[k].missing_reason) == (
+                "missing",
+                "evidence_failed_verification",
+            )
+
+
+def test_a_delimited_label_column_beats_repeating_dates_when_the_binder_names_none():
+    rows = [r | {"Date": f"{i % 2 + 1} June 2026"} for i, r in enumerate(MOSTLY)]
+    out = _res(_table(rows), op="group_sum", column="Amt", group_by="Category")
+    assert (out.group_by, out.group_sep) == ("Detail", "·")
+    plain = [{"Detail": d, "Date": "1 June 2026", "Amt": "1,00"} for d in ("a", "b", "c")]
+    assert _res(_table(plain), op="group_sum", column="Amt", group_by="Nope") == "group_ambiguous"
+
+
+async def test_a_ranked_breakdown_filtered_to_one_group_drops_the_filter_once_and_is_partial():
+    from tests.unit.test_category_fallback import _grid
+
+    one = _bind(
+        op="group_sum",
+        column="Transaction amount",
+        group_by="Description",
+        where={"Description": "Rent · Landlord"},
+    )
+    llm = FakeLLM(one)  # one binding for the whole series: the code-dropped filter is shared
+    out = await map_fields(CTX, _grid(3), [DOC], Retr([_stmt_hit()]), llm)
+    assert len(llm.calls) == 1
+    assert [out[f"category_{i}"].value for i in (1, 2, 3)] == ["Rent", "Card purchase", "Utilities"]
+    assert {r.status for r in out.values()} == {"partial"}
+
+
+async def test_a_filter_keeping_several_groups_is_kept():
+    from tests.unit.test_category_fallback import _grid
+
+    two = _bind(
+        op="group_sum",
+        column="Transaction amount",
+        group_by="Description",
+        where={"Balance": "0,00"},
+    )
+    out = await map_fields(CTX, _grid(2), [DOC], Retr([_stmt_hit()]), FakeLLM(two, two, two, two))
+    assert out["category_1"].value == "Rent" and out["category_1"].status == "populated"

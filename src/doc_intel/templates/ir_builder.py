@@ -8,6 +8,7 @@ import json
 import re
 import unicodedata
 import uuid
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from itertools import groupby
 from typing import Literal, get_args
@@ -29,12 +30,14 @@ from doc_intel.templates.schemas import (
     IRDraft,
     IRField,
     SlotType,
+    StatusBand,
+    StatusRule,
     TemplateIR,
 )
 
 log = structlog.get_logger()
 
-IR_BUILDER_VERSION = 11  # bump when build_ir output changes, so library templates are re-extracted
+IR_BUILDER_VERSION = 12  # bump when build_ir output changes, so library templates are re-extracted
 
 # Logged ids must be structural: xlsx ids hold the sheet name, sdt ids the control's tag, and an
 # unknown anchor_id is free LLM text; anything else in quotes is logged as '?'.
@@ -811,6 +814,92 @@ def _retype_amounts(fields: list[IRField]) -> list[IRField]:
     ]
 
 
+# shortcut: English comparison words (symbols are language-neutral); add words per language
+# when a template's status key needs them.
+_KEY_PART = re.compile(r"\s*(?:[·;|\n]|\s{3,})\s*")
+_PCT = r"(?P<pct>\d+(?:[.,]\d+)?)\s*%"
+_BAND_TESTS = (
+    ("within", re.compile(r"\bwithin\s*" + _PCT, re.IGNORECASE)),
+    ("beyond", re.compile(r"(?:>|\bmore than\b|\bover\b|\bbeyond\b)\s*" + _PCT, re.IGNORECASE)),
+    (
+        "meets",
+        re.compile(
+            r"(?:≥|>=|\bat or above\b|\bon or above\b|\bat least\b|\bmeets?\b)\s*"
+            r"(?:the\s+)?(?P<ref>[^\W\d_]+)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def status_key(text: str) -> tuple[str, list[StatusBand]] | None:
+    """(reference word, bands) of a status key ("On track ≥ target · At risk within 5% · Off
+    track > 5% from target"): every part one labelled band, exactly one `meets` band naming the
+    reference, at least two bands, distinct labels. None for any other text."""
+    bands: list[StatusBand] = []
+    ref = None
+    for part in filter(None, _KEY_PART.split(text.strip())):
+        found = next(((t, m) for t, rx in _BAND_TESTS if (m := rx.search(part))), None)
+        if found is None:
+            return None
+        test, m = found
+        label = part[: m.start()].strip(" :=-\u2013")
+        label = label.rsplit(":", 1)[1].strip() if ":" in label else label
+        if not has_letter(label):
+            return None
+        pct = float(m["pct"].replace(",", ".")) if test != "meets" else None
+        if test == "meets":
+            ref = m["ref"].casefold()
+        bands.append(StatusBand(label=label, test=test, pct=pct))
+    labels = [b.label.casefold() for b in bands]
+    meets = sum(b.test == "meets" for b in bands)
+    if ref is None or meets != 1 or len(bands) < 2 or len(set(labels)) < len(labels):
+        return None
+    return ref, bands
+
+
+_ROW_CELL = re.compile(r"^(.*):r(\d+)c\d+$")
+_NUMBER_TYPES = ("number", "currency", "percent")
+
+
+def _unit_id(anchor_id: str) -> str:
+    return ":".join(anchor_id.split(":")[:2])  # "pptx:s5" of "pptx:s5:sp6:r1c3"
+
+
+def status_rules(fields: list[IRField], anchors: list[Anchor]) -> list[IRField]:
+    """The status key a static text of a slide or body states (`status_key`), set on the one text
+    cell of each table row there that has exactly two numeric cells, one of them under the
+    column the key refers to ("target"): that cell is the target, the other the actual."""
+    keys: dict[str, tuple[str, list[StatusBand]]] = {}
+    for a in anchors:
+        if not a.tokens and (key := status_key(a.text)):
+            # shortcut: the first key of a slide serves all its tables; key per table (nearest
+            # by position) if a template prints two keys on one slide.
+            keys.setdefault(_unit_id(a.anchor_id), key)
+    rows: dict[tuple[str, str], list[IRField]] = defaultdict(list)
+    for f in fields:
+        if m := _ROW_CELL.match(f.anchor_id):
+            rows[(m[1], m[2])].append(f)
+    rules: dict[str, StatusRule] = {}
+    for (table, _), cells in rows.items():
+        if (key := keys.get(_unit_id(table))) is None:
+            continue
+        ref, bands = key
+        nums = [c for c in cells if c.expected_type in _NUMBER_TYPES]
+        texts = [c for c in cells if c.expected_type == "text"]
+        header = {c.field_id: (c.context or "").rsplit("/", 1)[-1].strip().casefold() for c in nums}
+        targets = [c for c in nums if header[c.field_id] == ref]
+        if len(nums) == 2 and len(texts) == 1 and len(targets) == 1:
+            actual = next(c for c in nums if c is not targets[0])
+            rules[texts[0].field_id] = StatusRule(
+                target=targets[0].field_id, actual=actual.field_id, bands=bands
+            )
+    return [
+        f.model_copy(update={"status_rule": rules[f.field_id]}) if f.field_id in rules else f
+        for f in fields
+    ]
+
+
 async def build_ir(
     llm: LLMClient,
     amap: AnchorMap,
@@ -870,4 +959,5 @@ async def build_ir(
         else f
         for f in fields
     ]
+    fields = status_rules(fields, amap.anchors)
     return TemplateIR(fields=fields, template_id=template_id, version=1, format=amap.format)

@@ -7,6 +7,7 @@ import re
 import time
 import unicodedata
 import uuid
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Hashable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -31,6 +32,7 @@ from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.derived import (
     Computed,
     Table,
+    _real,
     both_tags,
     compute,
     named,
@@ -79,8 +81,10 @@ from doc_intel.mapping.schemas import (
     Value,
 )
 from doc_intel.mapping.verifier import (
+    _NUMBER,
     MIN_QUOTE_CHARS,
     TYPED_TYPES,
+    _number_spans,
     anchored_span,
     bound_labels,
     canonical_value,
@@ -322,7 +326,10 @@ async def _retrieve(
     document_ids: list[uuid.UUID],
     retriever: Retriever,
     heading: str | None = None,
+    opening: bool = False,
 ) -> list[Hit]:
+    """The ranked hits; on the opening unit the sources' opening chunks first and pinned (they
+    score 0.0 and `curate` drops unpinned ones), as `_retrieve_batch` gives the unit's batch."""
     # the whole chunk budget goes to ranked hits: unscored neighbor chunks are left out by curate
     top_n = min(_chunk_budget(), MAX_PRIMARY_HITS)
     hits = await retriever.search(ctx, query, document_ids=document_ids, top_n=top_n)
@@ -330,7 +337,10 @@ async def _retrieve(
         seen = {h.chunk_id for h in hits}
         lead = await retriever.search(ctx, heading or "", document_ids=document_ids, top_n=1)
         hits += [h for h in lead if h.chunk_id not in seen]
-    return select_context(hits) if hits else hits
+    first = await retriever.opening(ctx, document_ids) if opening else []
+    pinned = {h.chunk_id for h in first}
+    hits = [*first, *(h for h in hits if h.chunk_id not in pinned)]
+    return select_context(hits, pinned=len(first)) if hits else hits
 
 
 Intent = tuple[str, Literal["CR", "DR"] | None]  # (op, tag), see `derivation_intent`
@@ -346,6 +356,12 @@ class _Shared:
     series: dict[str, tuple[IRField, Intent]] = dc_field(default_factory=dict)
     # a refused binding per key: the other slots of the intent or series make no new call
     failed: dict[Hashable, MissingReason] = dc_field(default_factory=dict)
+    # the first rank a series' table has no group or row for: higher ranks make no call
+    # shortcut: per series key, so a slot with its own where filter is ended by another's count;
+    # upgrade by keying on the filter if templates mix filters within one series.
+    beyond: dict[Hashable, int] = dc_field(default_factory=dict)
+    # series whose shared binding had a one-group filter dropped by code: every slot is partial
+    dropped: set[Hashable] = dc_field(default_factory=set)
 
 
 async def map_field(
@@ -358,16 +374,18 @@ async def map_field(
     retry: tuple[LLMExtraction[Any], list[str]] | None = None,
     rank: int | None = None,
     shared: _Shared | None = None,
+    opening: bool = False,
 ) -> FieldMappingResult:
     """`retry`: an earlier reply and why it was rejected, sent with the first extraction. `rank`:
-    the slot number of a derived slot in a numbered grid. `shared`: see `_Shared`."""
+    the slot number of a derived slot in a numbered grid. `shared`: see `_Shared`. `opening`: the
+    slot is on the opening unit, its context starts with the sources' opening chunks."""
     if field.mode == "derived":  # before the row types: a group_sum slot is a table or a list
         return await _derived(ctx, field, document_ids, retriever, llm, rank, shared)
     if field.expected_type in _ROW_TYPES:
         group = await map_group(ctx, [[field]], document_ids, retriever, llm, other_headings)
         return group[field.field_id]
     heading = bounded_field(field).context
-    hits = await _retrieve(ctx, field_query(field), document_ids, retriever, heading)
+    hits = await _retrieve(ctx, field_query(field), document_ids, retriever, heading, opening)
     if not hits:
         return _missing(field, "no_relevant_chunks", document_ids)
     if field.mode == "synthesis" and field.expected_type not in TYPED_TYPES:
@@ -808,6 +826,14 @@ async def _bound(
             "feasible false with a reason."
         )
         return await _bound(llm, field, found, (bind, [note]), intent)
+    if spec == "column_missing" and retry is None:  # one correction, naming the real headers
+        heads = json.dumps(list(table.headers), ensure_ascii=False)
+        note = (
+            f"column_missing: a header that binding names is not a header of "
+            f"{bind.table.strip().lower()}; copy every header exactly from {heads}, or reply "
+            "feasible false with a reason."
+        )
+        return await _bound(llm, field, found, (bind, [note]), intent)
     if spec == "group_ambiguous":  # no column holds the group: the LLM sorts the rows
         sorted_rows = await _categorized(llm, field, table)
         if isinstance(sorted_rows, str):
@@ -868,6 +894,14 @@ def _with_intent(
     code when the result is no valid derivation."""
     op, tag = intent or (bound.op, None)
     tag = tag or (bound.tag if op != "diff" else None)  # no stated direction: the binder's tag
+    numeric = field.expected_type in ("number", "currency", "percent")
+    if (
+        numeric
+        and op in ("top", "argmax", "argmin")
+        and bound.pick
+        and not _real(table, bound.pick)
+    ):
+        bound = bound.model_copy(update={"pick": None})  # a number slot takes the ranked amount
     resolved = resolve_columns(table, bound.model_copy(update={"op": op}), tag)
     if isinstance(resolved, str):
         return resolved
@@ -895,13 +929,20 @@ def _with_intent(
         spec[name] = spec[name] if op in only else None
     if op not in ("group_sum", "group_count"):
         spec["group_sep"] = None
-    numeric = field.expected_type in ("number", "currency", "percent")
     if op in ("top", "argmax", "argmin") and not numeric and spec["pick"] in (None, bound.column):
         return "intent_mismatch"  # a text slot would take the amount cell
     try:
         return Derivation.model_validate(spec)
     except ValidationError:
         return "derivation_inconsistent"
+
+
+def _one_group(table: Table, spec: Derivation) -> bool:
+    """A filtered breakdown whose `where` keeps the rows of exactly one group."""
+    if spec.op not in ("group_sum", "group_count") or not spec.where:
+        return False
+    groups = compute(table, spec.model_copy(update={"top_n": None, "rank": None}), "table")
+    return isinstance(groups, Computed) and len(groups.value) == 1
 
 
 def _row_evidence(table: Table, cited: tuple[Any, ...]) -> list[Evidence] | None:
@@ -954,6 +995,7 @@ async def _derived(
     elif intent and intent[0] != "top" and not rank:
         key = (*intent, _residual(field))
     memo = shared.bound.get(key) if shared and key is not None and not field.derivation else None
+    unfiltered = False
 
     def run(table: Table, spec: Derivation) -> Computed | str:
         if rank and spec.op in ("group_sum", "top"):
@@ -977,9 +1019,12 @@ async def _derived(
         # ids, so summary_row is missing; upgrade by letting the binding call fix presets
     elif memo:
         table, spec = memo
+        unfiltered = key in shared.dropped if shared else False
         out = run(table, spec)
     elif shared and key is not None and key in shared.failed:
         return _missing(field, shared.failed[key], docs)  # no new call for a refused binding
+    elif shared and key is not None and rank and rank >= shared.beyond.get(key, rank + 1):
+        return _missing(field, "evidence_failed_verification", docs)
     else:
         bound = await _bound(llm, lead, found, intent=intent)
         if isinstance(bound, str):
@@ -987,19 +1032,31 @@ async def _derived(
                 shared.failed.setdefault(key, bound)
             return _missing(field, bound, docs)
         table, spec, bind = bound
+        if rank and _one_group(table, spec):
+            # a ranked breakdown compares groups: a filter leaving one group is dropped by code,
+            # then shared like any unfiltered binding; the dropped filter makes it partial
+            log.info("derived_rejected", slot_id=field.field_id, code="where_one_group")
+            spec, unfiltered = spec.model_copy(update={"where": {}}), True
         out = run(table, spec)
-        if out == "summary_row":  # one corrective re-binding naming the flagged rows
+        empty_where = out == "no_rows" and bool(spec.where)
+        if out == "summary_row" or empty_where:  # one corrective re-binding
             log.info("derived_rejected", slot_id=field.field_id, code=out)
             ids = ", ".join(summary_rows(table, spec))
             note = (
-                f"summary_row: rows {ids} equal the sum of the rows before them, so they look "
-                "like printed totals, subtotals or carried-forward rows; list every such row in "
-                "exclude_rows."
+                f"no_rows: where {json.dumps(spec.where, ensure_ascii=False)} keeps no row, a "
+                "where value must equal a whole cell exactly; use tag for receipts or payments, "
+                "else leave where empty."
+                if empty_where
+                else f"summary_row: rows {ids} equal the sum of the rows before them, so they "
+                "look like printed totals, subtotals or carried-forward rows; list every such "
+                "row in exclude_rows."
             )
             again = await _bound(llm, lead, found, (bind, [note]), intent)
             if isinstance(again, str):
                 return _missing(field, "evidence_failed_verification", docs)
             table, spec, _ = again
+            # the filter's meaning is the model's guess
+            unfiltered = unfiltered or (empty_where and not spec.where)
             out = run(table, spec)
     if (
         shared
@@ -1009,6 +1066,10 @@ async def _derived(
         and (not isinstance(out, str) or out in ("rank_tied", "rank_out_of_range"))
     ):
         shared.bound.setdefault(key, (table, spec))  # a failed rank is the series' too
+        if unfiltered:
+            shared.dropped.add(key)
+    if out == "rank_out_of_range" and shared and key is not None and rank:
+        shared.beyond[key] = min(rank, shared.beyond.get(key, rank))
     if isinstance(out, str):
         log.info("derived_rejected", slot_id=field.field_id, code=out)  # code only, never text
         return _missing(
@@ -1028,7 +1089,9 @@ async def _derived(
         log.info("derived_rejected", slot_id=field.field_id, code="evidence")
         return _missing(field, "evidence_failed_verification", docs)
     typed = field.expected_type in TYPED_TYPES
-    assigned = spec.group_by == ASSIGNED  # model-made group labels: never verified, review them
+    # model-made group labels, a whole cell standing in for a category, or a filter the
+    # corrective re-binding dropped: review them
+    assigned = spec.group_by == ASSIGNED or out.loose or unfiltered
     return FieldMappingResult(
         field_id=field.field_id,
         status="partial" if assigned else "populated",
@@ -1234,6 +1297,20 @@ def _echoes_heading(field: IRField, value: Any) -> bool:
     items = value if isinstance(value, list) else [value]
     words = [set(_WORDS.findall(normalize(str(i)))) for i in items]
     return bool(words) and all(w and w <= heading for w in words)
+
+
+def _restates_spec(field: IRField, value: Any, quotes: list[str]) -> bool:
+    """A text value its quotes do not state whose every word (three or more) is a word of the
+    slot's own spec (label, description, token, context, section path): template text echoed
+    back, never source content. A verbatim value is never one."""
+    if field.expected_type in TYPED_TYPES or not isinstance(value, str):
+        return False
+    if _extractive(field.expected_type, value, quotes):
+        return False
+    own = (field.label, field.description, field.constraints.token or "", field.context or "")
+    spec = " ".join((*own, *field.section_path))
+    words = set(_WORDS.findall(normalize(value)))
+    return len(words) >= 3 and words <= set(_WORDS.findall(normalize(spec)))
 
 
 def _header_rows(text: str, quotes: list[str]) -> list[str]:
@@ -1494,6 +1571,11 @@ def _rejection(
     if note := _rule_note(field, value, evidence, hits):
         return "slot_rule", note
     quotes = [e.quote for e in evidence]
+    if _restates_spec(field, value, quotes):
+        return "echoes_spec", (
+            f"{shown} restates the slot's own description; copy or summarise what the source "
+            "says instead, or reply not_found."
+        )
     if field.expected_type in TYPED_TYPES and not (
         value_in_quotes(value, field.expected_type, quotes)
         or (field.mode == "synthesis" and derived_in_quotes(value, field.expected_type, quotes))
@@ -1931,16 +2013,17 @@ def _verified_row(
     return cells, evidence, support, anchored
 
 
-def _cited_lines(hits: list[Hit], evidence: list[Evidence]) -> list[Evidence]:
-    """Every line of the chunks a record cites, each a verbatim quote: a small model cites the
-    right chunk but copies record 1's row into every record."""
-    cited = {e.chunk_id for e in evidence}
+def _cited_lines(hits: list[Hit], evidence: list[Evidence] | None) -> list[Evidence]:
+    """Every line of the chunks a record cites (`evidence`; None: of every retrieved chunk), each
+    a verbatim quote: a small model cites the right chunk but copies record 1's row into every
+    record."""
+    cited = {e.chunk_id for e in evidence} if evidence is not None else None
     return _evidence(
         hits,
         [
             LLMQuote(chunk_id=str(h.chunk_id), quote=line.strip())
             for h in hits
-            if h.chunk_id in cited
+            if cited is None or h.chunk_id in cited
             for line in h.text.splitlines()
         ],
     )
@@ -1988,6 +2071,14 @@ def _record_row(types: list[str], hits: list[Hit], record: LLMRecord | None) -> 
     spans = evidence + lines
     support = [states(s.quote) for s in spans]
     key = next((j for j, c in enumerate(cells) if c), 0)
+    if not any(st[key] for st in support):
+        # Tier 3: no quote states the key (a reformatted row): the one line of any retrieved
+        # chunk stating the key and the most other cells; anchorless, so the record is partial
+        found = [(e, st) for e in _cited_lines(hits, None) if (st := states(e.quote))[key]]
+        most = max((sum(st) for _, st in found), default=0)
+        top = [(e, st) for e, st in found if sum(st) == most]
+        if most >= 2 and len(top) == 1:
+            return cells, [*spans, top[0][0]], [*support, top[0][1]], None
     best = max(range(len(spans)), key=lambda i: (support[i][key], sum(support[i])), default=None)
     return cells, spans, support, best if best is not None and any(support[best]) else None
 
@@ -2046,13 +2137,16 @@ def _record_results(
     types = [_cell_types(row_fields, by_n.get(i + 1)) for i, row_fields in enumerate(group)]
     rows = [_record_row(types[i], hits, by_n.get(i + 1)) for i in range(len(group))]
     anchors = [(i, r[1][r[3]]) for i, r in enumerate(rows) if r[3] is not None]
+    # one source line anchoring two records: which template row it belongs to is a guess
+    by_span = Counter((a.chunk_id, normalize(a.quote)) for _, a in anchors)
+    twins = {i for i, a in anchors if by_span[(a.chunk_id, normalize(a.quote))] > 1}
     results = {}
     for i, (row_fields, (cells, spans, support, anchor)) in enumerate(
         zip(group, rows, strict=True)
     ):
         others = [a for k, a in anchors if k != i]
         kept: dict[int, tuple[Value, list[int]]] = {}
-        loose = False
+        loose = i in twins
         # a keyed card is a one-row group whose slots may come from different source rows
         stray = _stray_cells(types[i], cells, hits, spans) if len(group) > 1 else set()
         for j, field in enumerate(row_fields):
@@ -2105,7 +2199,32 @@ def _record_results(
                 conflict_details=None,
                 provenance="rag",
             )
-    return _shared_figures(group, results)
+    return _shared_figures(group, _copied_records(group, results))
+
+
+def _copied_records(
+    group: list[list[IRField]], results: dict[str, FieldMappingResult]
+) -> dict[str, FieldMappingResult]:
+    """Two records of one group stating the same two or more values are one source record in two
+    template rows (cited by two lines, e.g. a register row and a prose restatement): which row it
+    belongs to is a guess, so each such row is `partial`."""
+    kept = {
+        i: tuple(sorted(normalize(str(r.value)) for f in row if (r := results[f.field_id]).value))
+        for i, row in enumerate(group)
+    }
+    for i, row in enumerate(group):
+        if len(kept[i]) < 2 or sum(v == kept[i] for v in kept.values()) < 2:
+            continue
+        for f in row:
+            if results[f.field_id].status == "populated":
+                results[f.field_id] = results[f.field_id].model_copy(
+                    update={
+                        "status": "partial",
+                        "confidence": CONF_PARTIAL,
+                        "missing_reason": "insufficient_evidence",
+                    }
+                )
+    return results
 
 
 def _shared_figures(
@@ -2338,6 +2457,17 @@ def _role_key(label: str) -> str:
     return _ROLE_FILLER.sub("", normalize(label)) or normalize(label)
 
 
+def _stated_times(n: int | float | str | None, evidence: list[Evidence]) -> int:
+    """How often the distinct verified quotes state the number `n` (one text is counted once, and
+    a quote inside another not again): a tracker line stating "3" for three stages fills three
+    slots without any of them taking another's role."""
+    if n is None or isinstance(n, str):
+        return 0
+    quotes = {normalize(e.quote) for e in evidence}
+    widest = [q for q in quotes if not any(q != o and q in o for o in quotes)]
+    return sum(float(d) == float(n) for q in widest for d, _ in _number_spans(q, _NUMBER, False))
+
+
 async def _check_slot_roles(
     llm: LLMClient,
     fields: list[IRField],
@@ -2387,6 +2517,9 @@ async def _check_slot_roles(
         evidence = list(
             {(e.chunk_id, e.quote): e for f in group for e in results[f.field_id].evidence}.values()
         )
+        number = canonical_value(results[group[0].field_id].value, group[0].expected_type)
+        if group[0].expected_type in _NUMERIC and _stated_times(number, evidence) >= len(group):
+            continue  # stated once per slot: a shared small figure, no collision
         reason: MissingReason = "evidence_failed_verification"
         try:
             keep = await check_roles(llm, group, str(results[group[0].field_id].value), evidence)
@@ -2516,7 +2649,8 @@ async def map_batch(
         return {f.field_id: _missing(f, "no_relevant_chunks", document_ids) for f in fields}
 
     async def alone(f: IRField) -> FieldMappingResult:
-        return await map_field(ctx, f, document_ids, retriever, llm, siblings.get(f.field_id, ()))
+        sibs = siblings.get(f.field_id, ())
+        return await map_field(ctx, f, document_ids, retriever, llm, sibs, opening=opening)
 
     try:  # a transport LLMError propagates: the worker retries
         values = await extract_batch(llm, fields, hits)
@@ -2654,8 +2788,9 @@ async def _map_fields(
                     todo.append(f)
             first_unit = bool(todo) and _unit(todo[0]) == opening
             if len(todo) == 1 and (not first_unit or todo[0].mode == "synthesis"):
+                sibs = siblings.get(todo[0].field_id, ())
                 results[todo[0].field_id] = await map_field(
-                    ctx, todo[0], document_ids, retriever, llm, siblings.get(todo[0].field_id, ())
+                    ctx, todo[0], document_ids, retriever, llm, sibs, opening=first_unit
                 )
             elif todo:
                 results |= await map_batch(
@@ -2666,11 +2801,210 @@ async def _map_fields(
                     by_fact[key] = results[f.field_id]
         if on_field:
             await on_field(len(results), "")
+    await _prose_fallback(ctx, fields, results, document_ids, retriever, llm, siblings)
     _check_ranks(fields, results, ranked)
     rejected = await _check_slot_roles(llm, fields, results, shared)
     ungrouped = [f for f in fields if f.field_id in rejected and f.field_id not in groups]
     await _retry_roles(ctx, ungrouped, fields, rejected, document_ids, retriever, llm, results)
+    _keyed_rows(fields, results)
+    computed_statuses(fields, results)
     return {f.field_id: results[f.field_id] for f in fields}
+
+
+def _demote(results: dict[str, FieldMappingResult], fid: str) -> None:
+    r = results[fid]
+    if r.status == "populated":
+        results[fid] = r.model_copy(
+            update={
+                "status": "partial",
+                "confidence": CONF_PARTIAL,
+                "missing_reason": "insufficient_evidence",
+            }
+        )
+
+
+def _off_column(k: int, n: int, result: FieldMappingResult) -> bool:
+    """The k-th of a template row's n numeric cells holds a number its cited source table row has
+    in another column: a source row line with exactly n single-number cells pairs them by
+    position. A prose quote, or a row of another width, has no column to compare."""
+    for e in result.evidence:
+        for line in e.quote.splitlines():
+            if line.count("|") < 2:
+                continue
+            nums = [
+                c
+                for cell in line.strip().strip("|").split("|")
+                if (c := canonical_value(cell.strip(), "number")) is not None
+            ]
+            want = canonical_value(str(result.value), "number")
+            if len(nums) == n and want in nums and nums[k] != want:
+                return True
+    return False
+
+
+def _keyed_rows(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """Cells of a native table's rows, each verified alone (a keyed table is no record grid): a
+    cell holding another column's number of its cited source row (`_off_column`), one figure in
+    two numeric cells of a row unless its quotes state it twice, and two rows with the
+    same two or more values are one source row in two template rows. Either way the cells are
+    `partial` (which cell or row it belongs to is a guess), so no status is computed from them."""
+    rows: dict[tuple[str, str], list[IRField]] = defaultdict(list)
+    width: dict[tuple[str, str], list[IRField]] = defaultdict(list)  # every numeric cell, by column
+    for f in fields:
+        if (m := _CELL.match(f.anchor_id)) and f.expected_type in _NUMERIC:
+            width[(m[1], m[2])].append(f)
+            if results[f.field_id].status == "populated":
+                rows[(m[1], m[2])].append(f)
+    for key, cells in rows.items():
+        ordered = sorted(width[key], key=lambda f: int(_CELL.match(f.anchor_id)[3]))  # type: ignore[index]
+        for f in cells:
+            if _off_column(ordered.index(f), len(ordered), results[f.field_id]):
+                _demote(results, f.field_id)
+    values: dict[tuple[str, str], tuple[str, ...]] = {}
+    for key, cells in rows.items():
+        by_value: dict[Any, list[IRField]] = defaultdict(list)
+        for f in cells:
+            by_value[canonical_value(results[f.field_id].value, f.expected_type)].append(f)
+        for n, same in by_value.items():
+            quoted = [e for f in same for e in results[f.field_id].evidence]
+            if len(same) > 1 and _stated_times(n, quoted) < len(same):
+                for f in same:
+                    _demote(results, f.field_id)
+        values[key] = tuple(sorted(normalize(str(results[f.field_id].value)) for f in cells))
+    for (table, _), vals in values.items():
+        twins = [k for k, v in values.items() if k[0] == table and v == vals]
+        if len(vals) >= 2 and len(twins) > 1:
+            for key in twins:
+                for f in rows[key]:
+                    _demote(results, f.field_id)
+
+
+# shortcut: EN/ES words for a stated limit direction; add words per language when a source needs
+# them (with neither or both, the key is read literally and the status is partial). No bare
+# "min" (minutes), "most" or "least": only the phrases "at most" / "at least".
+_CEILING = frozenset("maximum max ceiling cap máximo maximo".split())
+_FLOOR = frozenset("minimum floor mínimo minimo".split())
+_CEILING_PHRASE, _FLOOR_PHRASE = re.compile(r"\bat most\b"), re.compile(r"\bat least\b")
+
+
+def computed_statuses(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """A status cell under a template status key (`IRField.status_rule`) that is not `populated`
+    from the source and not set by the user: its band, computed from the row's `populated` target
+    and actual, cited by their quotes. The target's quotes saying a maximum flip the comparison;
+    `partial` when they state no direction. Anything unverified or not computable is kept."""
+    for f in fields:
+        rule, now = f.status_rule, results.get(f.field_id)
+        if rule is None or now is None or now.status in ("populated", "conflict"):
+            continue  # a stated status stays, a conflict is never resolved
+        if now.provenance != "rag":
+            continue
+        target, actual = results.get(rule.target), results.get(rule.actual)
+        if not (target and actual and target.status == actual.status == "populated"):
+            continue
+        try:
+            t, a = float(str(target.value)), float(str(actual.value))
+        except ValueError:
+            continue
+        if t == 0:
+            continue
+        quoted = " ".join(e.quote for e in target.evidence).casefold()
+        said = set(_WORDS.findall(quoted))
+        ceiling = bool(said & _CEILING or _CEILING_PHRASE.search(quoted))
+        floor = bool(said & _FLOOR or _FLOOR_PHRASE.search(quoted))
+        down = ceiling and not floor
+        gap = abs(a - t) / abs(t) * 100
+        if (a <= t) if down else (a >= t):
+            band = next(b for b in rule.bands if b.test == "meets")  # one, see StatusRule
+        else:
+            near = [b for b in rule.bands if b.test == "within" and gap <= (b.pct or 0)]
+            far = [b for b in rule.bands if b.test == "beyond" and gap > (b.pct or 0)]
+            if near:
+                band = min(near, key=lambda b: b.pct or 0)
+            elif far:
+                band = max(far, key=lambda b: b.pct or 0)
+            else:
+                continue
+        cited = all(r.provenance == "rag" and r.evidence for r in (target, actual))
+        sure = ceiling != floor and cited
+        results[f.field_id] = FieldMappingResult(
+            field_id=f.field_id,
+            status="populated" if sure else "partial",
+            value=band.label,
+            evidence=[*target.evidence, *actual.evidence],
+            confidence=CONF_TYPED if sure else CONF_PARTIAL,
+            missing_reason=None if sure else "insufficient_evidence",
+            checked_documents=now.checked_documents,
+            conflict_details=None,
+            provenance="rag",
+        )
+
+
+async def _prose_fallback(
+    ctx: TenantContext,
+    fields: list[IRField],
+    results: dict[str, FieldMappingResult],
+    document_ids: list[uuid.UUID],
+    retriever: Retriever,
+    llm: LLMClient,
+    siblings: dict[str, list[str]],
+) -> None:
+    """A derived slot no table answers (the binder found none, `not_found_by_llm`, or the sources
+    have no table at all: the figures sit in prose, a pipe- or space-separated line), or one only
+    the IR model called derived (no `derivation_intent`, not a ranking slot) whose computation
+    failed, is mapped extractively, its grid as one record group: verified quotes only, and at
+    most `partial`, since no code ranked or summed it. A slot with an intent whose table failed
+    its computation keeps its `missing`."""
+    missed = [
+        f
+        for f in fields
+        if f.mode == "derived" and f.derivation is None and results[f.field_id].status == "missing"
+    ]
+    reasons = {"not_found_by_llm"}
+    if any(results[f.field_id].missing_reason == "no_relevant_chunks" for f in missed):
+        if not tables(await retriever.table_chunks(ctx, document_ids)):
+            reasons.add("no_relevant_chunks")  # no table at all, not a failed binding
+    ranked = _ranking_slots(fields)
+    todo = [
+        f.model_copy(update={"mode": "extractive", "derivation": None})
+        for f in missed
+        if results[f.field_id].missing_reason in reasons
+        # derived by the IR model alone (code names no aggregate: "Closing Balance") and its
+        # computation failed: a printed figure may still state it
+        or (derivation_intent(f) is None and f.field_id not in ranked)
+    ]
+    derived_ids = {f.field_id for f in todo}
+    # a card's other slots (a date beside a derived name and value) join its record, so every
+    # cell of one card comes from one source line
+    cards = {(_unit(f), f.card) for f in todo if f.card}
+    todo += [
+        f
+        for f in fields
+        if f.mode != "derived"
+        and f.card
+        and (_unit(f), f.card) in cards
+        and results[f.field_id].provenance == "rag"
+    ]
+    found: dict[str, FieldMappingResult] = {}
+    grouped = row_groups(todo)
+    for group in grouped:
+        found |= await map_group(ctx, group, document_ids, retriever, llm)
+    for f in todo:
+        if f.field_id in derived_ids and f.field_id not in found:
+            sibs = siblings.get(f.field_id, ())
+            found[f.field_id] = await map_field(ctx, f, document_ids, retriever, llm, sibs)
+    for fid, r in found.items():
+        if r.status in ("missing", "conflict"):
+            if r.status == "conflict":
+                results[fid] = r  # never resolved, never relabelled partial
+            continue
+        results[fid] = r.model_copy(
+            update={
+                "status": "partial",
+                "confidence": min(r.confidence, CONF_PARTIAL),
+                "missing_reason": "insufficient_evidence",
+            }
+        )
+        log.info("derived_prose_fallback", slot_id=fid, status=r.status)  # codes only, no text
 
 
 def _slot_rank(field: IRField, ranked: set[str]) -> int | None:
@@ -2765,13 +3099,15 @@ async def _retry_roles(
     its groups are role-checked once more, never retried again."""
     shared = shared_facts(fields)
     siblings = sibling_headings(fields)
+    opening = _unit(fields[0]) if fields else None
     retried = set()
     for f in todo:
         before, note = rejected[f.field_id]
         _log_rejected(f.field_id, ["slot_role"])
         retry = (_echo(before.value, before.evidence), [note])
         sibs = siblings.get(f.field_id, ())
-        after = await map_field(ctx, f, document_ids, retriever, llm, sibs, retry)
+        first = _unit(f) == opening
+        after = await map_field(ctx, f, document_ids, retriever, llm, sibs, retry, opening=first)
         if after.status == "missing" or normalize(str(after.value)) == normalize(str(before.value)):
             continue
         retried.add(f.field_id)

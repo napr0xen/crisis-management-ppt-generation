@@ -117,7 +117,8 @@ async def test_not_found_and_unknown_table_are_missing():
 async def test_no_tables_and_absent_column_and_row_gap_are_missing():
     r = await map_field(CTX, _field(SUM), [DOC], Retr([]), FakeLLM())
     assert r.missing_reason == "no_relevant_chunks"
-    r = await map_field(CTX, _field(), [DOC], Retr([_hit()]), FakeLLM(_bind(where={"Nope": "x"})))
+    nope = _bind(where={"Nope": "x"})  # Phase 37: one corrective re-binding, then missing
+    r = await map_field(CTX, _field(), [DOC], Retr([_hit()]), FakeLLM(nope, nope))
     assert (r.status, r.missing_reason) == ("missing", "no_relevant_chunks")
     gap = _hit(rows=("R01", "R03", "R04"))
     r = await map_field(CTX, _field(SUM), [DOC], Retr([gap]), FakeLLM())
@@ -560,3 +561,98 @@ async def test_bound_takes_a_stray_field_without_a_retry():
     )
     assert not isinstance(out, str) and out[1].op == "sum" and out[1].group_by is None
     assert len(llm.calls) == 1
+
+
+# ---- Phase 37: one corrective re-binding for a misnamed header or an empty where ----------------
+CREDITS = ("credit_transaction_count", "Number of Credits", "NUMBER OF CREDITS")
+
+
+async def test_a_where_that_keeps_no_row_gets_one_corrective_rebinding():
+    field = _named(*CREDITS, expected_type="number")
+    llm = FakeLLM(
+        _amount(op="count", where={"Description": "Transfer received"}), _amount(op="count")
+    )
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    # the corrective binding dropped the filter: the count is right but at most partial
+    assert (out.status, out.value) == ("partial", 3)
+    assert len(llm.calls) == 2
+    note = llm.calls[1][0][-1]["content"]
+    assert "no_rows" in note and "Transfer received" in note
+
+
+async def test_a_misnamed_header_gets_one_corrective_rebinding_naming_the_headers():
+    field = _named("largest_debit_amount", "Largest Debit Amount", "LARGEST DEBIT")
+    llm = FakeLLM(_amount(op="top", where={"Kind": "x"}), _amount(op="top"))
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    assert (out.status, out.value) == ("populated", 2000)
+    note = llm.calls[1][0][-1]["content"]
+    assert "column_missing" in note and '"Booking date"' in note
+
+
+async def test_a_numeric_top_slot_ignores_a_misnamed_pick():
+    field = _named("largest_debit_amount", "Largest Debit Amount", "LARGEST DEBIT")
+    llm = FakeLLM(_amount(op="top", pick="Amount ($)"))
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    assert (out.status, out.value, len(llm.calls)) == ("populated", 2000, 1)
+
+
+async def test_a_second_bad_binding_still_fails_closed():
+    field = _named(*CREDITS, expected_type="number")
+    empty = _amount(op="count", where={"Description": "nothing like it"})
+    llm = FakeLLM(empty, empty)
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    assert out.status == "missing" and len(llm.calls) == 2
+    bad = _amount(op="top", where={"Nope": "x"})
+    llm = FakeLLM(bad, bad)
+    field = _named("largest_debit_amount", "Largest Debit Amount", "LARGEST DEBIT")
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    assert out.status == "missing" and len(llm.calls) == 2
+
+
+async def test_a_rebinding_that_drops_its_where_filter_is_at_most_partial():
+    field = _named("total_payments_acme", "Total payments to Acme", "TOTAL PAYMENTS")
+    llm = FakeLLM(_amount(op="sum", where={"Description": "Acme"}), _amount(op="sum"))
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm)
+    assert out.status == "partial"
+
+
+async def test_a_derived_slot_without_an_intent_whose_computation_fails_is_extracted_partial():
+    from doc_intel.mapping.engine import map_fields
+
+    closing = _named("closing_balance_2", "Closing Balance", "CLOSING BALANCE")
+    text = _hit().model_copy(
+        update={"element_type": "text", "rows": None, "text": "New balance: 402.031,45 $"}
+    )
+    retr = Retr([_stmt_hit()])
+    retr.search = lambda *a, **k: _async([text])
+    reply = json.dumps(
+        {
+            "candidates": [
+                {
+                    "value": "402.031,45",
+                    "quotes": [{"chunk_id": str(text.chunk_id), "quote": text.text}],
+                }
+            ],
+            "not_found": False,
+            "incomplete": False,
+        }
+    )
+    mixed = _amount(op="sum")  # CR and DR cells, no tag: mixed_tags
+    out = await map_fields(CTX, [closing], [DOC], retr, FakeLLM(mixed, reply))
+    assert (out["closing_balance_2"].status, out["closing_balance_2"].value) == (
+        "partial",
+        402031.45,
+    )
+
+
+async def test_an_intent_slot_whose_computation_fails_stays_missing():
+    from doc_intel.mapping.engine import map_fields
+
+    dep = _named("total_deposits", "Total Deposits", "TOTAL DEPOSITS")
+    bad = _amount(op="sum", where={"Description": "nothing like it"})
+    out = await map_fields(CTX, [dep], [DOC], Retr([_stmt_hit()]), FakeLLM(bad, bad))
+    assert out["total_deposits"].status == "missing"
+
+
+async def _async(value):
+    return value
