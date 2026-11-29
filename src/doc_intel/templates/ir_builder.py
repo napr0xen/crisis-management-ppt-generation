@@ -8,7 +8,7 @@ import json
 import re
 import unicodedata
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from itertools import groupby
 from typing import Literal, get_args
@@ -37,7 +37,7 @@ from doc_intel.templates.schemas import (
 
 log = structlog.get_logger()
 
-IR_BUILDER_VERSION = 12  # bump when build_ir output changes, so library templates are re-extracted
+IR_BUILDER_VERSION = 13  # bump when build_ir output changes, so library templates are re-extracted
 
 # Logged ids must be structural: xlsx ids hold the sheet name, sdt ids the control's tag, and an
 # unknown anchor_id is free LLM text; anything else in quotes is logged as '?'.
@@ -327,6 +327,27 @@ def _snap_token(f: IRField, a: Anchor | None) -> IRField:
     return f.model_copy(update={"constraints": f.constraints.model_copy(update={"token": hits[0]})})
 
 
+def _drop_reason(
+    f: IRField, a: Anchor | None, grids: set[str], row_tables: set[str], seen: bool
+) -> str | None:
+    """Why `_repair` drops a draft field, else None. `records_cell` fields come back as one
+    `fill_table_rows` field from `_empty_tables`, so they are no lost anchor."""
+    if a and f.write_mode == "fill_table_rows" and a.kind != "table_cell":
+        return "rows_on_text"
+    if f.write_mode == "fill_table_rows" and _table_of(f.anchor_id) in grids:
+        return "rows_on_grid"
+    if f.write_mode == "fill_cell" and _table_of(f.anchor_id) in row_tables:
+        return "records_cell"
+    if a and f.write_mode == "replace_token" and not a.tokens and not a.is_placeholder:
+        return "tokenless_text"
+    if f.write_mode == "replace_token" and _is_picture(f.constraints.token):
+        return "picture"
+    if a and a.kind == "table_cell" and a.table and a.table.row == 0 and a.text.strip():
+        if not a.tokens:  # a header label, never a field; an empty row-0 cell stays fillable
+            return "header_label"
+    return "duplicate" if seen else None
+
+
 def _repair(draft: BatchDraft, amap: AnchorMap) -> BatchDraft:
     """Fix or drop model slips that are safe: removing a field never fabricates one."""
     anchors = {a.anchor_id: a for a in amap.anchors}
@@ -339,32 +360,24 @@ def _repair(draft: BatchDraft, amap: AnchorMap) -> BatchDraft:
     row_tables = {t for t in _row_tables(amap) if len(rows.get(t, ())) > 1}
     kept: list[IRField] = []
     seen: set[tuple[str, str, str | None]] = set()
+    dropped: Counter[str] = Counter()  # one code per rule, so a benign drop never reads as a loss
     changed = False
     for original in draft.fields:
         a = anchors.get(original.anchor_id)
         f = _snap_token(original, a)
         changed |= f is not original
-        if a and f.write_mode == "fill_table_rows" and a.kind != "table_cell":
-            continue
-        if f.write_mode == "fill_table_rows" and _table_of(f.anchor_id) in grids:
-            continue
-        if f.write_mode == "fill_cell" and _table_of(f.anchor_id) in row_tables:
-            continue  # records cell by cell: `_empty_tables` adds one fill_table_rows field
-        if a and f.write_mode == "replace_token" and not a.tokens and not a.is_placeholder:
-            continue
-        if f.write_mode == "replace_token" and _is_picture(f.constraints.token):
-            continue
-        if a and a.kind == "table_cell" and a.table and a.table.row == 0 and a.text.strip():
-            if not a.tokens:  # a header label, never a field; an empty row-0 cell stays fillable
-                continue
         key = (f.anchor_id, f.write_mode, f.constraints.token)
-        if a and key in seen:
+        if reason := _drop_reason(f, a, grids, row_tables, a is not None and key in seen):
+            dropped[reason] += 1
             continue
         seen.add(key)
         kept.append(f)
-    if len(kept) < len(draft.fields):
+    if dropped:
         log.info(
-            "ir_repaired", dropped=len(draft.fields) - len(kept), anchor_count=len(amap.anchors)
+            "ir_repaired",
+            dropped=sum(dropped.values()),
+            anchor_count=len(amap.anchors),
+            reasons=dict(dropped),
         )
     return (
         draft.model_copy(update={"fields": kept})
@@ -618,6 +631,51 @@ def _grid(f: IRField) -> tuple[tuple[str, str] | None, object]:
     return _slot_key(f), m[1] if m else tuple(f.section_path[:1])
 
 
+def _grid_headings(fields: list[IRField], anchors: list[Anchor]) -> list[IRField]:
+    """A numbered pptx grid (one slide, one field_id word, every row) whose names state no ranking
+    gets its heading appended to each member's section_path when that heading names one
+    ("LARGEST PAYMENTS" over `payment_amount_1..4`): the nearest static text above the grid's
+    top row, inside its x-span, that is not one of its column labels (the members' contexts).
+    The live IR model writes the shape name, not the heading, into section_path. A heading
+    naming the other direction than the grid is ignored.
+    shortcut: pptx only (`pos`); docx/xlsx grids rely on section_path, upgrade if one needs it."""
+    pos = {a.anchor_id: a.pos for a in anchors}
+    statics = [a for a in anchors if not a.tokens and a.pos and has_letter(a.text)]
+    grids: dict[tuple[str, str], list[IRField]] = defaultdict(list)  # (slide, key word): all rows
+    for f in fields:
+        if (key := _slot_key(f)) and pos.get(f.anchor_id) and (m := _SLIDE.match(f.anchor_id)):
+            grids[(m[1], key[0])].append(f)
+    heading: dict[str, str] = {}
+    for members in grids.values():
+        if any(_names_ranking(f) for f in members):
+            continue
+        slide = _SLIDE.match(members[0].anchor_id)[1]  # type: ignore[index]
+        xs = [pos[f.anchor_id][0] for f in members]  # type: ignore[index]
+        top = min(pos[f.anchor_id][1] for f in members)  # type: ignore[index]
+        labels = {f.context for f in members if f.context}
+        above = [
+            a
+            for a in statics
+            if (m := _SLIDE.match(a.anchor_id))
+            and m[1] == slide
+            and a.pos[1] < top  # type: ignore[index]
+            and min(xs) <= a.pos[0] <= max(xs)  # type: ignore[index]
+            and a.text.strip() not in labels
+        ]
+        if not above:
+            continue
+        text = max(above, key=lambda a: a.pos[1]).text.strip()  # type: ignore[index]
+        own = _direction((members[0].field_id,))
+        if _RANK_WORDS & _words((text,))[0] and _direction((text,)) in (None, own):
+            heading |= {f.field_id: text for f in members}
+    return [
+        f.model_copy(update={"section_path": [*f.section_path, heading[f.field_id]]})
+        if f.field_id in heading
+        else f
+        for f in fields
+    ]
+
+
 def _ranking_slots(fields: list[IRField]) -> set[str]:
     """The slots of a numbered grid (same slide, field_id first word and number) that holds a
     number or currency slot and names a ranking: a label and its amount are one record, so either
@@ -699,6 +757,26 @@ _NARRATIVE_WORDS = frozenset(
     "comentarios observacion observaciones hallazgo hallazgos recomendacion "
     "recomendaciones".split()
 )
+# Phase 38: framing slots ("[Short description 1]", "[Headline message for the period]"), named
+# by the label only: field ids carry section names ("spend_overview_key_message"), and a key
+# message is a sentence the source states, copied verbatim.
+_FRAMING_WORDS = frozenset(
+    "description descriptions summary summaries overview headline headlines agenda descripcion "
+    "descripciones resumen".split()
+)
+# shortcut: English/Spanish words only, add words per language when a template needs them.
+_BALANCE_WORDS = frozenset("balance balances saldo saldos".split())
+
+
+def _stated_balance(f: IRField) -> bool:
+    """A `derived` slot naming a balance that no code op computes: a balance is a point-in-time
+    figure the source states ("New balance"), never an aggregate of a column."""
+    return (
+        f.mode == "derived"
+        and f.derivation is None
+        and derivation_intent(f) is None
+        and bool(_BALANCE_WORDS & _words((f.label, f.field_id))[0])
+    )
 
 
 def _is_narrative(f: IRField) -> bool:
@@ -708,7 +786,10 @@ def _is_narrative(f: IRField) -> bool:
     return (
         f.expected_type in ("text", "paragraphs", "bullet_list")
         and _slot_key(f) is None
-        and bool(_NARRATIVE_WORDS & _words((f.label, f.field_id))[0])
+        and bool(
+            _NARRATIVE_WORDS & _words((f.label, f.field_id))[0]
+            or _FRAMING_WORDS & _words((f.label,))[0]
+        )
     )
 
 
@@ -942,6 +1023,7 @@ async def build_ir(
     fields = [_with_anchor_data(f, by_id[f.anchor_id]) for f in _caption_types(fields, by_id)]
     fields = _retype_amounts(fields)
     fields = [f.model_copy(update={"slot_type": slot_type(f)}) for f in fields]
+    fields = _grid_headings(fields, amap.anchors)
     ranking = _ranking_slots(fields)
     fields = [
         f.model_copy(update={"mode": "derived"})
@@ -952,6 +1034,9 @@ async def build_ir(
         or f.field_id in ranking
         else f
         for f in fields
+    ]
+    fields = [
+        f.model_copy(update={"mode": "extractive"}) if _stated_balance(f) else f for f in fields
     ]
     fields = [
         f.model_copy(update={"mode": "synthesis"})

@@ -656,3 +656,68 @@ async def test_an_intent_slot_whose_computation_fails_stays_missing():
 
 async def _async(value):
     return value
+
+
+# ---- Phase 38: a where that only restates the direction is the tag, never a header ---------------
+LARGEST_DEBIT = ("largest_debit_amount", "Largest Debit Amount", "LARGEST DEBIT")
+
+
+async def test_a_direction_stated_as_a_where_filter_is_folded_into_the_tag():
+    # the live binder reply: where {"tag": "DR"} names no header, it is the direction
+    llm = FakeLLM(_amount(op="argmax", where={"tag": "DR"}, tag="DR"))
+    out = await map_field(CTX, _named(*LARGEST_DEBIT), [DOC], Retr([_stmt_hit()]), llm)
+    assert (out.status, out.value, len(llm.calls)) == ("populated", 2000, 1)
+
+
+async def test_a_where_direction_against_the_slot_fails_closed():
+    from doc_intel.mapping.derived import tables
+    from doc_intel.mapping.engine import _with_intent
+
+    t = tables([_stmt_hit()])[0]
+    out = _with_intent(
+        _named(*LARGEST_DEBIT), _draft(op="top", where={"tag": "CR"}), t, ("top", "DR")
+    )
+    assert out == "intent_mismatch"
+    # no stated direction: the filter's tag is the binder's own
+    out = _with_intent(_named("x", "X"), _draft(op="sum", where={"Type": "cr"}), t, None)
+    assert out.tag == "CR" and out.where == {}
+
+
+async def test_a_real_header_where_is_never_folded():
+    from doc_intel.mapping.derived import tables
+    from doc_intel.mapping.engine import _with_intent
+
+    t = tables([_stmt_hit()])[0]
+    where = {"Description": "Transfer received"}
+    out = _with_intent(_named(*LARGEST_DEBIT), _draft(op="top", where=where), t, ("top", "DR"))
+    assert out.where == where
+
+
+def test_a_where_direction_never_makes_a_net_movement_one_sided():
+    from doc_intel.mapping.derived import tables
+    from doc_intel.mapping.engine import _with_intent
+
+    t = tables([_stmt_hit()])[0]
+    net = _named("net_cash_movement", "Net Cash Movement", "NET MOVEMENT")
+    out = _with_intent(net, _draft(op="diff", where={"tag": "DR"}), t, ("diff", None))
+    assert isinstance(out, str)  # fails closed, never a debit-only "net"
+
+
+# ---- Phase 38: excluding rows the tag already drops is no exclusion ------------------------------
+SOURCE_1 = ("receipt_source_1", "Receipt Source 1", "Source", ("Slide 6", "LARGEST RECEIPTS"))
+
+
+async def test_excluded_rows_of_the_other_direction_are_ignored():
+    # live: the binder listed the debit rows of its bind view in exclude_rows for a receipt slot
+    field = _named(*SOURCE_1, expected_type="text")
+    reply = _amount(op="top", pick="Description", exclude_rows=["T1-R01", "T1-R03"])
+    llm = FakeLLM(reply)
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), llm, rank=1)
+    assert (out.status, out.value) == ("populated", "Transfer received · Gilwick INV-1")
+
+
+async def test_excluding_a_row_of_the_slot_direction_still_fails_closed():
+    field = _named(*SOURCE_1, expected_type="text")
+    reply = _amount(op="top", pick="Description", exclude_rows=["T1-R02"])  # the top receipt
+    out = await map_field(CTX, field, [DOC], Retr([_stmt_hit()]), FakeLLM(reply), rank=1)
+    assert out.status == "missing"

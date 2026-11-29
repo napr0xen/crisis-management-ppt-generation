@@ -30,6 +30,7 @@ from doc_intel.llm.gateway import (
 )
 from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.derived import (
+    _TAG,
     Computed,
     Table,
     _real,
@@ -548,7 +549,10 @@ def _escalation_skip(fields: list[IRField], reason: str, unfixable: bool) -> str
     retrieved chunk even after Tiers 1-3 (`unfixable`: no semantic rejection such as a wrong row
     or slot type, which a retry with its note does fix); live, 0 of 17 such retries changed a
     status. `circuit_open`: THINK_ESCALATION_MAX_FUTILE escalations in a row of this run changed
-    no status."""
+    no status. `status_rule`: a status cell under a template status key is computed by code from
+    its row's target and actual (`computed_statuses`); live, its retries changed nothing."""
+    if fields and all(f.status_rule is not None for f in fields):
+        return "status_rule"
     if reason == "verification_failed" and unfixable and fields and all(map(_structured, fields)):
         return "structured_slot"
     futile, limit = _FUTILE.get(), get_settings().think_escalation_max_futile
@@ -881,6 +885,14 @@ async def _categorized(llm: LLMClient, field: IRField, table: Table) -> Table | 
     return replace(table, headers=(*table.headers, ASSIGNED), rows=rows)
 
 
+_DIRECTION_ONLY = re.compile(r"(cr|dr)\.?", re.IGNORECASE)
+
+
+def _tag_of(cell: str) -> str | None:
+    found = _TAG.search(cell)
+    return found[1].upper() if found else None
+
+
 def _with_intent(
     field: IRField,
     bound: DerivationDraft,
@@ -894,6 +906,19 @@ def _with_intent(
     code when the result is no valid derivation."""
     op, tag = intent or (bound.op, None)
     tag = tag or (bound.tag if op != "diff" else None)  # no stated direction: the binder's tag
+    # Phase 38: the binder often states the direction as a filter on no header (where
+    # {"tag": "DR"}); that is the tag, and a direction against the slot's is no binding
+    said = {
+        k: m[1].upper()
+        for k, v in bound.where.items()
+        if _real(table, k) is None and (m := _DIRECTION_ONLY.fullmatch(v.strip()))
+    }
+    if said:
+        if len(set(said.values())) > 1 or (tag and {tag} != set(said.values())):
+            return "intent_mismatch"
+        tag = tag or next(iter(said.values()))
+        where = {k: v for k, v in bound.where.items() if k not in said}
+        bound = bound.model_copy(update={"where": where, "tag": tag})
     numeric = field.expected_type in ("number", "currency", "percent")
     if (
         numeric
@@ -931,6 +956,13 @@ def _with_intent(
         spec["group_sep"] = None
     if op in ("top", "argmax", "argmin") and not numeric and spec["pick"] in (None, bound.column):
         return "intent_mismatch"  # a text slot would take the amount cell
+    if tag and spec["exclude_rows"]:
+        # Phase 38: rows of the other direction are dropped by the tag already, so excluding
+        # them changes nothing (live, a receipt slot listed its view's debit rows)
+        other = {
+            r.id for _, r in table.rows if _tag_of(r.cells.get(bound.column, "")) not in (None, tag)
+        }
+        spec["exclude_rows"] = [i for i in spec["exclude_rows"] if i not in other]
     try:
         return Derivation.model_validate(spec)
     except ValidationError:

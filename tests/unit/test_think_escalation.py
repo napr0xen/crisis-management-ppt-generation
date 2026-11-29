@@ -412,3 +412,24 @@ async def test_the_same_rejection_twice_in_one_run_thinks_once():
     assert llm.thinks == [False, True, True, False]  # the second run skips the thinking call
     [skip] = [e for e in logs if e["event"] == "think_escalation_skipped"]
     assert (skip["slot_id"], skip["reason"]) == ("f", "verification_failed")
+
+
+# ---- Phase 38: a status cell under a status key is computed by code, never re-thought -----------
+async def test_a_status_rule_slot_never_thinks():
+    from doc_intel.templates.schemas import StatusBand, StatusRule
+
+    rule = StatusRule(
+        target="t",
+        actual="a",
+        bands=[
+            StatusBand(label="On track", test="meets"),
+            StatusBand(label="Off", test="beyond", pct=5),
+        ],
+    )
+    f = _field("text").model_copy(update={"status_rule": rule})
+    llm = FakeLLM(NOT_FOUND)
+    with capture_logs() as logs:
+        r = await map_field(CTX, f, DOCS, FakeRetriever([HIGH, H2]), llm)
+    assert (r.status, llm.thinks) == ("missing", [False])
+    [skip] = [e for e in logs if e["event"] == "think_escalation_skipped"]
+    assert skip["gate"] == "status_rule"

@@ -40,7 +40,8 @@ def draft_reply() -> str:
         a for a in build_anchor_map("pptx", BUILDERS["pptx"]()).anchors if a.kind in TEXT_KINDS
     ]
     assert len(anchors) >= 3
-    specs = [("incident_summary", "text"), ("spokesperson", "text"), ("customers", "number")]
+    # Phase 38: an extractive value, so no framing word ("summary") in its name
+    specs = [("incident_cause", "text"), ("spokesperson", "text"), ("customers", "number")]
     fields = [
         {
             "field_id": fid,
@@ -185,7 +186,7 @@ async def test_mapping_run_populates_misses_and_conflicts(
     assert len(llm.calls) == 6  # + the two prose slots' synthesis tries
     assert seen == {fid: [f"Sib {fid}"] for fid in seen} and len(seen) == 5  # handler wiring
 
-    summary = body["results"]["incident_summary"]
+    summary = body["results"]["incident_cause"]
     assert summary["status"] == "populated"
     assert summary["value"] == "Substation fire"
     assert summary["checked_documents"] == [str(source)]

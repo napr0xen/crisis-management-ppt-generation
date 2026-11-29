@@ -18,6 +18,7 @@ from doc_intel.templates.ir_builder import (
     _loggable,
     _repair,
     build_ir,
+    derivation_intent,
     validate,
 )
 from doc_intel.templates.schemas import (
@@ -592,7 +593,9 @@ async def test_slide_two_slips_are_repaired_without_a_retry():
     assert [f.field_id for f in ir.fields] == ["opening", "closing", "notes"]
     (event,) = [e for e in logs if e["event"] == "ir_repaired"]
     assert event["dropped"] == 3 and event["anchor_count"] == 5
-    assert set(event) - {"dropped", "anchor_count", "event", "log_level"} == set()
+    # Phase 38: one count per drop rule, codes only, so a benign drop never reads as a lost anchor
+    assert event["reasons"] == {"rows_on_text": 1, "tokenless_text": 1, "duplicate": 1}
+    assert set(event) - {"dropped", "anchor_count", "reasons", "event", "log_level"} == set()
 
 
 async def test_repair_applies_to_the_retry_reply_too():
@@ -1140,7 +1143,7 @@ def test_derived_mode_and_hidden_derivation():
     from doc_intel.templates.ir_builder import LLMIRField
     from doc_intel.templates.schemas import IRField
 
-    assert _version() == 12
+    assert _version() == 13
     assert "derived" in LLMIRField.model_json_schema()["properties"]["mode"]["enum"]
     assert "derivation" not in IRField.model_json_schema()["properties"]
     assert "derivation" not in LLMIRField.model_json_schema()["properties"]
@@ -1415,3 +1418,119 @@ async def test_a_directional_count_is_counted_over_the_rows(fid, label, ctx, wan
     assert derivation_intent(f) == want
     got = await _modes((fid, label, "number", ctx, "Slide 3"))
     assert got[fid] == ("derived" if want else "extractive")
+
+
+# ---- Phase 38: framing slots are written from the chunks; a stated balance is never derived ----
+async def test_framing_slots_are_synthesis_and_numbered_ones_stay_extractive():
+    got = await _modes(
+        ("agenda_description", "Agenda description", "text", "Agenda", "Slide 2"),
+        ("exec_desc", "Executive Summary description", "text", "Executive Summary", "Slide 2"),
+        ("headline", "Executive Summary headline message", "text", "", "Slide 3"),
+        ("risks_summary", "Key risks summary", "text", "", "Slide 9"),
+        ("overview", "Resumen del periodo", "text", "", "Slide 2"),
+        ("debit_description_2", "Debit Description 2", "text", "", "Slide 4"),
+        ("key_message_1", "Key message 1", "text", "Key messages", "Slide 3"),
+        # live: a key message is a sentence the source states; its id names its section
+        ("spend_overview_key_message", "Key message on spend distribution", "text", "", "Slide 4"),
+        ("account_name", "Account name", "text", "", "Slide 1"),
+    )
+    assert {k for k, v in got.items() if v == "synthesis"} == {
+        "agenda_description",
+        "exec_desc",
+        "headline",
+        "risks_summary",
+        "overview",
+    }
+
+
+async def test_an_intent_less_derived_balance_is_extractive_and_a_net_movement_stays_derived():
+    spec = [
+        ("closing_balance_2", "Closing Balance", "CLOSING BALANCE"),
+        ("saldo_final", "Saldo final", ""),
+        ("net_cash_movement", "Net Cash Movement", "NET MOVEMENT"),
+        ("avg_ticket", "Average ticket", ""),  # no intent, no balance: the binder's op stays
+    ]
+    amap = AnchorMap(
+        format="pptx", anchors=[_anchor(i, tokens=["{{t}}"], context=c) for i, _, c in spec]
+    )
+    fields = [
+        _typed_field(i, label, "currency").model_copy(update={"anchor_id": i, "mode": "derived"})
+        for i, label, _ in spec
+    ]
+    ir = await build_ir(FakeLLM(_reply(*fields)), amap, TID)
+    assert {f.field_id: f.mode for f in ir.fields} == {
+        "closing_balance_2": "extractive",
+        "saldo_final": "extractive",
+        "net_cash_movement": "derived",
+        "avg_ticket": "derived",
+    }
+
+
+async def test_a_numbered_grid_takes_the_ranking_heading_above_its_column_labels():
+    """Live: the IR model writes the shape name ("TextBox 33") into section_path, so the grid's
+    heading must come from the slide's geometry; a grid under a plain heading stays extractive."""
+
+    def static(i, text, x, y, slide=6):
+        a = _anchor(f"pptx:s{slide}:sp{i}", "shape_text", text=text)
+        return a.model_copy(update={"pos": (x, y)})
+
+    def slot(i, token, x, y, context, slide=6):
+        a = _anchor(f"pptx:s{slide}:sp{i}", "shape_text", tokens=[token], text=token)
+        return a.model_copy(update={"pos": (x, y), "context": context})
+
+    anchors = [
+        static(9, "LARGEST RECEIPTS", 29, 34),
+        static(10, "LARGEST PAYMENTS", 72, 34),
+        static(12, "Date", 14, 41),
+        static(16, "Amount", 46, 41),
+        static(18, "Date", 57, 41),
+        static(22, "Amount", 89, 41),
+        slot(24, "[Receipt Date 1]", 14, 48, "Date"),
+        slot(28, "[Receipt Amount 1]", 46, 48, "Amount"),
+        slot(30, "[Payment Date 1]", 57, 48, "Date"),
+        slot(34, "[Payment Amount 1]", 89, 48, "Amount"),
+        slot(66, "[Payment Date 2]", 57, 56, None),
+        slot(70, "[Payment Amount 2]", 89, 56, None),
+        # slide 3: a LARGEST tile above, but the grid sits under a plain heading
+        static(16, "LARGEST CREDIT", 70, 35, 3),
+        static(18, "INCOMING TRANSACTION DETAILS", 51, 54, 3),
+        static(20, "Date", 15, 61, 3),
+        static(26, "Amount", 83, 61, 3),
+        slot(28, "[Credit Date 1]", 15, 68, "Date", 3),
+        slot(34, "[Credit Amount 1]", 83, 68, "Amount", 3),
+    ]
+    spec = [
+        ("receipt_date_1", "pptx:s6:sp24", "Receipt Date 1", "date"),
+        ("receipt_amount_1", "pptx:s6:sp28", "Receipt Amount 1", "currency"),
+        ("payment_date_1", "pptx:s6:sp30", "Payment Date 1", "date"),
+        ("payment_amount_1", "pptx:s6:sp34", "Payment Amount 1", "currency"),
+        ("payment_date_2", "pptx:s6:sp66", "Payment Date 2", "date"),
+        ("payment_amount_2", "pptx:s6:sp70", "Payment Amount 2", "currency"),
+        ("credit_date_1", "pptx:s3:sp28", "Credit Date 1", "date"),
+        ("credit_amount_1", "pptx:s3:sp34", "Credit Amount 1", "currency"),
+    ]
+    by_id = {a.anchor_id: a for a in anchors}
+    fields = [
+        _field(fid, aid, "replace_token", token=by_id[aid].tokens[0]).model_copy(
+            update={
+                "label": label,
+                "expected_type": t,
+                "section_path": [aid.split(":")[1], "TextBox"],
+            }
+        )
+        for fid, aid, label, t in spec
+    ]
+    replies = [_reply(*[f for f in fields if f"{s}:" in f.anchor_id]) for s in ("s6", "s3")]
+    ir = await build_ir(FakeLLM(*replies), AnchorMap(format="pptx", anchors=anchors), TID)
+    got = {f.field_id: f for f in ir.fields}
+    assert {k for k, f in got.items() if f.mode == "derived"} == {
+        "receipt_date_1",
+        "receipt_amount_1",
+        "payment_date_1",
+        "payment_amount_1",
+        "payment_date_2",
+        "payment_amount_2",
+    }
+    assert got["payment_amount_2"].section_path[-1] == "LARGEST PAYMENTS"
+    assert got["receipt_date_1"].section_path[-1] == "LARGEST RECEIPTS"
+    assert derivation_intent(got["payment_amount_2"]) == ("top", "DR")
