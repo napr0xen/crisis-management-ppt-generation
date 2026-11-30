@@ -777,6 +777,35 @@ Cause: the user's live runs `43f1c6e9` (HarbourLink procurement `.docx`, 42.0 mi
     | bounded-think escalations (rescued) | n/a | 4 (0) | 3 (0) | 4 (1) | 5 (1) |
     | stored quotes not in the chunk text (verifier `normalize`) | - | 0 | 0 | 0 | 0 |
 
+  - **Live E2E, iterations 4+** (MLX Qwen3-14B-4bit only; avoidable (wrong) against gold; `data_granularity` rescored as synthesis and 3 finance slots `by_design`, so the baseline column is 38, not 41):
+
+    | | baseline `_p39d` | `_p40a` | `_p40b` | `_p40c` | `_p40d` | `_p40e` | `_p40f` (final code) |
+    |---|---|---|---|---|---|---|---|
+    | HarbourLink | 16 (9) | 18 (11) | 24 (15) | 21 (12) | 20 (11) | 19 (11) | 20 (11) |
+    | procurement PDF | 4 (0) | 3 (1) | 3 (1) | 3 (1) | 0 (0) | 0 (0) | 0 (0) |
+    | finance | 18 (4) | 9 (2) | 4 (0) | 0 (0) | 0 (0) | 0 (0) | 0 (0) |
+    | conflicts / fabricated citations | 1 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+    | mapping runtime (3 docs) | 47.6 min | 54.1 min | 44.2 min | 45.0 min | 45.2 min | 46.9 min | 46.4 min |
+
+    Procurement and finance: 0 avoidable on three consecutive runs (`_p40d`, `_p40e` on one code, `_p40f` after two review fixes). HarbourLink: near-deterministic after stable chunk refs and tie order (1 of 89 slots differs between `_p40d` and `_p40e`), not clean: off-topic commentary picks (key messages 2-3, insights 1-3, opportunity), the supply-continuity card, Slide 3 cards, decision row 1, cover subtitle.
+
+  - **Phase 39, iterations 4+ (accuracy loop, qwen3 14B only; Qwen3-14B-4bit on `mlx_lm`, the same model as Ollama `qwen3:14b`, for every call):**
+    - `IR_BUILDER_VERSION` 15: `is_period_peak`: an un-numbered "Period/Day with highest inflow/outflow" (period word in label or id, not context; month/week stay extractive) is derived: `group_sum` by the table's first date column (`derived.first_dated`, `by_date`), rank 1; no date column fails closed `group_ambiguous`.
+    - `IR_BUILDER_VERSION` 16: `is_top_category` / `_top_category_op`: an un-numbered "Highest spending / Most frequent category" is derived as rank-1 `group_sum` / `group_count`.
+    - `_page_carry_note` (`page_carry_balance`): an opening slot rejects a carried/brought-forward page balance when the same document labels a different opening/previous balance by words.
+    - `_sibling_values` (`sibling_value`): two entity slots of one unit with the same value: the one whose label names an institution keeps it.
+    - `_derived`: a dropped one-group `where` keeps the result `populated` when the names fix the op and the template does not name that group.
+    - `_check_slot_roles`: grid rows sharing a value skip the check when the evidence states it once per row (`_stated_times`, now also dates); card figures grouped by `_figure_key`; label phrases of 3-8 words grouped per unit; `slot_role_rejected` log event.
+    - `_stale_marked`: the stale marker must sit in the quote's own clause, within 12 words before it.
+    - `_prose` off for `date_period`/`entity_name`; `value_not_in_quote`; a `date_period` over 8 words or `entity_name` over 12 is `slot_type_mismatch`.
+    - Quote-first output: `LLMCandidate`/`LLMRow`/`LLMRecord` list `quotes` before `value`; prompts updated; topic-scope and current-period negative rules.
+    - Opening unit pins the first 3 chunks (`Retriever.opening`, `n=3`).
+    - Stable short chunk refs in mapping prompts (`c<index>`, `d<k>c<index>`; `chunk_refs`, `find_hit`; a UUID is still accepted); hits sorted by (-score, document order, `chunk_index`) before truncation.
+    - `field_query` drops template shape names from `section_path` (`_query_path`).
+    - `_shared_figures`/`_figure` treat a date or month/quarter-year as no figure (`_period`); a card caption holding a percent, decimal or currency amount is `caption_figure`.
+    - Gold files gain a `by_design` key for slots whose `partial` status is the guardrail-correct outcome, scored apart.
+    - Measured and rejected (DECISIONS ADR-020): BGE reranker stays off; per-slot `top_k` not reduced; embedding topic verifier rejected; slot queries drop shape names.
+
   - **Known limits:** remaining `missing` slots the sources do not state: the agenda and executive-summary framing, the price-inflation risk row (the word appears nowhere in the procurement source), risk levels and the evaluation-stage count, the three tile captions, `number_of_periods`, the finance commentary/trend slots (no trend is stated; synthesis never computes a figure). Model-side: `value_3` takes 3.84 instead of 82.4% (`partial`), key messages 2/3 and finance key findings vary per run. Unexplained, not fixed: the finance `debit_date_3/4` fail verification in every run since Phase 37 while their amounts and descriptions are `populated` (no reason code is logged for a failure that does not escalate); the risk-level escalations' bounded-think replies were invalid JSON in iteration 1 (4 replies; raw text is not logged by policy).
 
 ## Phase 39: Accuracy Loop on Three Live Documents (Card Captions, Keyed Tables, Rated Cards, Template Provenance)
@@ -787,7 +816,7 @@ Cause: the user's accuracy-then-speed request on the three test documents (Harbo
 - **Plan / done:** `ir_builder._caption_context` (`IR_BUILDER_VERSION` 14); keyed table rows as one-row record groups with row-label context and sibling rows (`_keyed_table_rows`, `row_label`, `table_row_headings`); one source row cited by two template rows `partial`; a computed status cell never demotes its row; table alignment (`_aligned_table`, `table_align.md`); rated cards (`_rated_cards`, `rating_align.md`); whole-word short cells; `stale_marked`; superseded-value prompt rules; title rule (`slot_values.md`); `_names_ranking` heading/first-word rule; `contradicts_direction`; `template` provenance (`template_agenda`, `template_captions`; user decision); captioned card values mapped alone when their record misses; record-cell reason codes; `STRUCTURED_THINK_TOKENS` 1024. Details: system-design § 7.11, DECISIONS ADR-019 Phase 39 note.
 - **Skipped, by decision:** pgvector/tsvector retrieval in Postgres (Qdrant hybrid dense + BM25 with RRF exists, ADR-011; guardrail 1); thinking on every first-pass records call and one records call per risk card set (both worse live); parallel slot extraction (measured on `mlx_lm.server`: two concurrent ~4k-token prompts 12.5 s vs 13.3 s sequential, prefill-bound).
 - **Exit:** failing tests first; `uv run ruff check .`, `uv run ruff format --check .`, `uv run alembic check`; `uv run pytest tests/unit tests/integration tests/security`; `uv run pytest tests/eval/bench -m eval -s`; `/ponytail-review`, `/ecc:code-review`, `/ecc:quality-gate`; live E2E of all three documents scored against the gold files (`data/parser_eval/scripts/score39.py`); Phase 1 (accuracy) clean, then Phase 2 (speed) with no accuracy regression.
-- **Status:** **In progress** (Phase 1, three iterations; Phase 2 not started).
+- **Status:** **In progress** (Phase 1: procurement and finance clean, HarbourLink not; Phase 2 not started).
   - **Gate (iteration 3 code):** ruff check and format clean; `alembic check`: no new upgrade operations; `pytest tests/unit tests/integration tests/security`: 2740 passed; bench: 1 passed, field accuracy 1.0, populated-but-wrong 0.0, fabricated citations 0 (Phases 34-38: 0.92); `/ecc:quality-gate`: exit 0 on 18 Python files; `/ponytail-review` (2 must/should-fix, fixed TDD: a keyed-table KeyError fallback, one header given to two columns read by neither); `/ecc:code-review` (code-reviewer agent: 0 critical/high, 5 medium fixed TDD: a RAG colour matched any cell, `stale_marked` on prose, magnitude suffixes in `contradicts_direction`, whole-word phrase in `_rated_level`, evidence-free `partial` only for `template`).
   - **Live E2E** (MLX Qwen3-14B-4bit; avoidable slots against gold; template-label slots counted apart):
 

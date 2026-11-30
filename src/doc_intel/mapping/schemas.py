@@ -55,8 +55,8 @@ class LLMQuote(_Strict):
 
 
 class LLMCandidate[V](_Strict):
+    quotes: list[LLMQuote]  # before the value: the model generates evidence first
     value: V
-    quotes: list[LLMQuote]
 
 
 class LLMExtraction[V](_Strict):
@@ -75,8 +75,8 @@ class LLMCell(_Strict):
 class LLMRow(_Strict):
     """One row per source record; `value` holds its cells in column order."""
 
-    value: list[LLMCell]
     quotes: list[LLMQuote]
+    value: list[LLMCell]
 
     def cells(self) -> list[str]:
         return [c.value for c in self.value]
@@ -92,8 +92,8 @@ class LLMRecord(_Strict):
     per slot in slot order."""
 
     n: int
-    value: list[LLMCell]
     quotes: list[LLMQuote]
+    value: list[LLMCell]
 
     def cells(self) -> list[str]:
         return [c.value for c in self.value]

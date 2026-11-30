@@ -13,7 +13,7 @@ from doc_intel.llm.gateway import (
     prompt_tokens,
 )
 from doc_intel.llm.prompts import load_prompt
-from doc_intel.mapping.retriever import format_hit
+from doc_intel.mapping.retriever import format_hits
 from doc_intel.mapping.schemas import (
     Evidence,
     LLMCandidateCheck,
@@ -28,7 +28,7 @@ from doc_intel.mapping.schemas import (
     LLMSynthesis,
     LLMTableAlign,
 )
-from doc_intel.mapping.verifier import normalize
+from doc_intel.mapping.verifier import find_hit, normalize
 from doc_intel.templates.anchors import has_letter
 from doc_intel.templates.ir_builder import SLOT_FORMAT, slot_type
 from doc_intel.templates.schemas import IRField
@@ -120,7 +120,7 @@ async def extract(
     is an earlier reply and why its values break the slot's rules, for one corrective call.
     `think_budget` makes it an escalated call: thinking on, up to that many reasoning tokens."""
     spec = _spec(field)
-    sources = "\n\n".join(format_hit(h) for h in hits)
+    sources = format_hits(hits)
     messages = [
         {"role": "system", "content": load_prompt("field_extract")},
         {"role": "user", "content": f"Field:\n{spec}\n\nChunks:\n\n{sources}"},
@@ -146,7 +146,7 @@ async def synthesize(llm: LLMClient, field: IRField, hits: list[Hit]) -> LLMSynt
     """One call writing short items for a list field or a synthesis-mode text field; `hits` must
     be those used for verification."""
     spec = bounded_field(field).model_dump_json(include=_SPEC_FIELDS, exclude_none=True)
-    sources = "\n\n".join(format_hit(h) for h in hits)
+    sources = format_hits(hits)
     messages = [
         {"role": "system", "content": load_prompt("field_synthesis")},
         {"role": "user", "content": f"Field:\n{spec}\n\nChunks:\n\n{sources}"},
@@ -231,7 +231,7 @@ async def extract_rows(
     """One schema-constrained call for a `fill_table_rows` field; `hits` verify it later.
     `think_budget` makes it an escalated call, as in `extract`."""
     spec = json.dumps(_rows_spec(field, other_headings), ensure_ascii=False)
-    sources = "\n\n".join(format_hit(h) for h in hits)
+    sources = format_hits(hits)
     messages = [
         {"role": "system", "content": load_prompt("table_rows")},
         {"role": "user", "content": f"Table:\n{spec}\n\nChunks:\n\n{sources}"},
@@ -317,7 +317,7 @@ def _batch_spec(fields: list[IRField]) -> dict[str, Any]:
 async def extract_batch(llm: LLMClient, fields: list[IRField], hits: list[Hit]) -> LLMSlotValues:
     """One schema-constrained call for the loose slots of one unit; `hits` verify it later."""
     spec = json.dumps(_batch_spec(fields), ensure_ascii=False)
-    sources = "\n\n".join(format_hit(h) for h in hits)
+    sources = format_hits(hits)
     messages = [
         {"role": "system", "content": load_prompt("slot_values")},
         {"role": "user", "content": f"Slots:\n{spec}\n\nChunks:\n\n{sources}"},
@@ -365,7 +365,7 @@ async def extract_records(
     `think_budget` makes it an escalated call, as in `extract`. A batch of a bigger group passes
     its first record number `start` and the whole group's `think`."""
     spec = json.dumps(_records_spec(group, other_headings, start), ensure_ascii=False)
-    sources = "\n\n".join(format_hit(h) for h in hits)
+    sources = format_hits(hits)
     messages = [
         {"role": "system", "content": load_prompt("slot_records")},
         {"role": "user", "content": f"Records:\n{spec}\n\nChunks:\n\n{sources}"},
@@ -406,11 +406,10 @@ async def check_candidates(
     if not field.context or extraction.not_found or not extraction.candidates:
         return extraction
     spec = bounded_field(field)
-    by_id = {str(h.chunk_id): h for h in hits}
     by_pos = {(h.document_id, h.chunk_index): h for h in hits if h.chunk_index is not None}
     quotes = []
     for i, cand in enumerate(extraction.candidates[:_MAX_CHECKED]):
-        first = by_id.get(cand.quotes[0].chunk_id) if cand.quotes else None
+        first = find_hit(hits, cand.quotes[0].chunk_id) if cand.quotes else None
         prev = None
         if first is not None and first.chunk_index is not None:
             prev = by_pos.get((first.document_id, first.chunk_index - 1))

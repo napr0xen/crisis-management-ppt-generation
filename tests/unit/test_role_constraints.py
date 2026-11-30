@@ -152,6 +152,41 @@ def test_two_labelled_openings_stay_a_conflict():
     assert r.status == "conflict"
 
 
+CARRY = "| Balance carried forward |  |  | 1.109.541,72 CR"
+STATED = "Previous balance: 444.132,10 $"
+
+
+def _carry_status(stated=STATED, want=1109541.72):
+    hit = _ledger(CARRY, stated, roles=("carry_forward", "data"))
+    slot = _slot("Opening Balance", "currency", "Amount")
+    r = _resolve(slot, hit, _cand(want, (hit, CARRY)))
+    return r.status, r.missing_reason
+
+
+def test_a_page_carry_balance_is_rejected_when_the_source_words_label_the_opening():
+    assert _carry_status()[0] == "missing"
+    # a Spanish word-labelled opening rejects it too
+    assert _carry_status(stated="Saldo inicial: 444.132,10 $")[0] == "missing"
+
+
+def test_a_page_carry_balance_stays_when_no_word_labelled_opening_exists():
+    assert _carry_status(stated="| 03 Jan | Payment | 3,100.00 |")[0] == "populated"
+    assert _carry_status(stated="Balance brought forward 4,200.00")[0] == "populated"
+
+
+def test_a_page_carry_balance_stays_when_the_labelled_opening_is_the_same_amount():
+    assert _carry_status(stated="Previous balance: 1.109.541,72 $")[0] == "populated"
+
+
+def test_another_documents_opening_balance_never_rejects_a_carry_balance():
+    own = _ledger(CARRY, "| 03 Jan | Payment | 3,100.00 |", roles=("carry_forward", "data"))
+    other = _ledger(STATED, "| 03 Jan | Fee | 5,00 |", roles=("data", "data"))
+    assert own.document_id != other.document_id
+    slot = _slot("Opening Balance", "currency", "Amount")
+    r = resolve(slot, [own, other], _ext(_cand(1109541.72, (own, CARRY))), DOCS)
+    assert r.status == "populated"
+
+
 def test_context_direction_counts_only_for_a_bare_label():
     text = "Closing balance after debits: 4,100.00"
     hit, slot = _hit(text), _slot("Closing balance", "currency", "Credits this month")

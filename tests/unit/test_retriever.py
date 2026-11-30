@@ -176,9 +176,9 @@ async def test_opening_returns_the_first_chunks_of_each_document_in_document_ord
     d1, d2, d3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     store = NeighborStore({d1: 5, d2: 1})
     got = await Retriever(FakeEmbedder(), store).opening(CTX, [d2, d1, d3])
-    assert [(h.document_id, h.chunk_index) for h in got] == [(d2, 0), (d1, 0), (d1, 1)]
+    assert [(h.document_id, h.chunk_index) for h in got] == [(d2, 0), (d1, 0), (d1, 1), (d1, 2)]
     ctx, ids = store.retrieved[0]
-    assert ctx == CTX and ids == [chunk_id(d, i) for d in (d2, d1, d3) for i in (0, 1)]
+    assert ctx == CTX and ids == [chunk_id(d, i) for d in (d2, d1, d3) for i in (0, 1, 2)]
     assert await Retriever(FakeEmbedder(), NeighborStore({})).opening(CTX, []) == []
 
 
@@ -212,3 +212,69 @@ def test_format_hit_leaves_a_mismatched_or_text_hit_unchanged():
     assert format_hit(_table_hit(text, one)).split("\n", 1)[1] == text
     assert format_hit(_table_hit(text, None)).split("\n", 1)[1] == text
     assert format_hit(_hits(1)[0].model_copy(update={"block_ids": ["B01"]})).endswith("\nt0")
+
+
+def test_opening_pins_the_first_three_chunks_by_default():
+    import inspect
+
+    assert inspect.signature(Retriever.opening).parameters["n"].default == 3
+
+
+# ---- C1: short stable chunk refs in mapping prompts ------------------------------------------
+def _refs_hits():
+    d1, d2 = uuid.uuid4(), uuid.uuid4()
+    return [_hit_at(d1, 3), _hit_at(d1, 4), _hit_at(d2, 0), _hit_at(d2, 3)]
+
+
+def test_format_hits_shows_c_refs_for_one_document_and_dk_refs_for_several():
+    from doc_intel.mapping.retriever import format_hits
+
+    d = uuid.uuid4()
+    one = [_hit_at(d, 3), _hit_at(d, 7)]
+    assert [ln.split(" | ")[0] for ln in format_hits(one).split("\n") if ln.startswith("[")] == [
+        "[c3",
+        "[c7",
+    ]
+    many = _refs_hits()
+    heads = [ln.split(" | ")[0] for ln in format_hits(many).split("\n") if ln.startswith("[")]
+    assert heads == ["[d1c3", "[d1c4", "[d2c0", "[d2c3"]
+    odd = _hit_at(d, 1).model_copy(update={"chunk_index": None})
+    assert format_hits([odd]).startswith(f"[{odd.chunk_id} |")
+
+
+def test_find_hit_takes_a_ref_or_the_uuid_in_any_case_and_never_an_unretrieved_chunk():
+    from doc_intel.mapping.verifier import find_hit
+
+    hits = _refs_hits()
+    assert find_hit(hits, "d2c3") is hits[3] and find_hit(hits, " D2C3 ") is hits[3]
+    assert find_hit(hits, str(hits[1].chunk_id).upper()) is hits[1]
+    assert find_hit(hits, "d3c0") is None and find_hit(hits, "c3") is None
+    assert find_hit(hits[:2], "c4") is hits[1]  # one document: the bare ref
+
+
+def test_verify_quote_accepts_a_ref_and_still_checks_the_text():
+    from doc_intel.mapping.verifier import verify_quote
+
+    hits = _refs_hits()
+    hits[3] = hits[3].model_copy(update={"text": "the second document's own words"})
+    quote = hits[3].text
+    assert verify_quote(hits, "d2c3", quote) is hits[3]
+    assert verify_quote(hits, "d1c3", quote) is None  # the cited chunk does not hold it
+    assert verify_quote(hits, "d9c9", quote) is None
+
+
+def test_pools_resolve_a_ref_and_search_every_retrieved_hit_for_an_unknown_one():
+    from doc_intel.mapping.engine import _pools
+
+    hits = _refs_hits()
+    assert _pools(hits, "d1c3")[0] == [hits[0], hits[1]]  # the cited hit and its neighbour
+    assert _pools(hits, "d7c7") == [[], hits]  # an unknown ref: all retrieved hits, no others
+
+
+async def test_search_orders_tied_scores_by_document_order_then_chunk_index():
+    d1, d2 = uuid.uuid4(), uuid.uuid4()
+    tied = [_hit_at(d2, 0), _hit_at(d1, 5), _hit_at(d1, 2), _hit_at(d2, 1)]
+    top = _hit_at(d2, 9, score=0.9)
+    store = FakeStore([*tied, top])
+    got = await Retriever(FakeEmbedder(), store).search(CTX, "q", [d1, d2], top_n=4)
+    assert [(h.document_id, h.chunk_index) for h in got] == [(d2, 9), (d1, 2), (d1, 5), (d2, 0)]

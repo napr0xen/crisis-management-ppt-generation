@@ -191,7 +191,9 @@ def compute(table: Table, spec: Derivation, expected_type: ExpectedType) -> Comp
     picked = _NUMERIC_TYPES | {"text", "date"}
     wanted = {
         "count": {"number"},
-        "group_sum": {"text", "number", "currency"} if spec.rank else {"table", "bullet_list"},
+        "group_sum": {"text", "date", "number", "currency"}
+        if spec.rank
+        else {"table", "bullet_list"},
         "group_count": {"text", "number"} if spec.rank else {"table", "bullet_list"},
         "top": picked,
         "argmax": picked,
@@ -366,12 +368,20 @@ def _dated(table: Table, header: str) -> bool:
     return bool(cells) and all(canonical_value(t, "date") is not None for t in cells)
 
 
-def resolve_columns(table: Table, spec: DerivationDraft, tag: str | None) -> DerivationDraft | str:
+def first_dated(table: Table) -> str | None:
+    """The table's first date column in header order."""
+    return next((h for h in table.headers if _dated(table, h)), None)
+
+
+def resolve_columns(
+    table: Table, spec: DerivationDraft, tag: str | None, by_date: bool = False
+) -> DerivationDraft | str:
     """`spec` with every named header replaced by the table's real one (equal after `normalize`),
     the amount column (also of a count with a tag) and group column found from the table's
     structure (`_amount`, `_group`), and `group_sep` set from the group column's values; a
     failure code `column_missing`,
-    `column_ambiguous` or `group_ambiguous`. `spec.op` is the op the slot means."""
+    `column_ambiguous` or `group_ambiguous`. `spec.op` is the op the slot means. `by_date` groups
+    by the first date column (a peak-period slot), whatever the binder named."""
     fixed: dict[str, object] = {}
     # a directional count's column is found below; a lookup's is a plain header
     counted = (spec.op in ("count", "group_count") and not tag) or spec.op == "lookup"
@@ -389,7 +399,8 @@ def resolve_columns(table: Table, spec: DerivationDraft, tag: str | None) -> Der
             return column
         fixed["column"] = column
     if spec.op in ("group_sum", "group_count"):
-        if (group := _group(table, spec)) == "group_ambiguous":
+        group = (first_dated(table) or "group_ambiguous") if by_date else _group(table, spec)
+        if group == "group_ambiguous":
             return group
         fixed |= {"group_by": group, "group_sep": _sep(table, group)}
     where = {_real(table, k): v for k, v in spec.where.items()}
@@ -549,7 +560,7 @@ def _groups(
         if any(sums[n] == sums[k] for n in ranked[max(spec.rank - 2, 0) : spec.rank + 1] if n != k):
             return "rank_tied"  # the rank order among equal sums would be arbitrary
         cited = tuple((h, r, None) for (h, r), _ in members[k])
-        if kind == "text":
+        if kind in ("text", "date"):
             return Computed(k, cited, loose=k in whole)
         return Computed(fmt(sums[k], [k]), cited, sums[k], loose=k in whole)
     ranked = ranked[: spec.top_n]

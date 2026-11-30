@@ -368,7 +368,7 @@ async def test_overlong_reply_gets_one_corrective_retry_with_the_measured_number
     assert len(llm.calls) == 2
     retry = llm.calls[1][0]
     assert [m["role"] for m in retry[-2:]] == ["assistant", "user"]
-    assert retry[-2]["content"].startswith('{"items":[{"value":"A long item')
+    assert retry[-2]["content"].startswith('{"items":[{"quotes":[],"value":"A long item')
     assert len(retry[-2]["content"]) <= RETRY_ECHO_CHARS
     n = len(f"{LONG}\n{LONG}")
     assert f"total {n} characters and 2 items" in retry[-1]["content"]

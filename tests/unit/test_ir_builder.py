@@ -1186,7 +1186,7 @@ def test_derived_mode_and_hidden_derivation():
     from doc_intel.templates.ir_builder import LLMIRField
     from doc_intel.templates.schemas import IRField
 
-    assert _version() == 14
+    assert _version() == 16
     assert "derived" in LLMIRField.model_json_schema()["properties"]["mode"]["enum"]
     assert "derivation" not in IRField.model_json_schema()["properties"]
     assert "derivation" not in LLMIRField.model_json_schema()["properties"]
@@ -1243,7 +1243,7 @@ async def test_numbered_ranking_and_breakdown_slots_are_forced_to_derived():
         "payment_amount_1": "derived",
         "category_1_amount": "derived",
         "categoria_2": "derived",
-        "highest_spending_category": "extractive",
+        "highest_spending_category": "derived",  # un-numbered: the top group, computed
         "note_1": "extractive",
     }
 
@@ -1325,6 +1325,42 @@ async def test_directional_totals_and_largest_singletons_are_forced_to_derived()
         "nm",
         "ctx_net",
     }
+
+
+@pytest.mark.parametrize(
+    ("fid", "label", "typ", "want"),
+    [
+        ("period_with_highest_inflow", "Period with Highest Inflow", "text", ("group_sum", "CR")),
+        ("busiest_day", "Day with highest outflow", "date", ("group_sum", "DR")),
+        ("p", "Periodo con mayor ingreso", "text", ("group_sum", "CR")),
+        ("p", "Dia de mayor retiro", "date", ("group_sum", "DR")),
+        ("p", "Month with highest inflow", "text", None),  # needs date bucketing: extractive
+        ("p", "Semana con mayor ingreso", "text", None),
+        ("p", "Largest deposit", "text", None),
+        ("period_with_highest_inflow", "Highest inflow", "text", ("group_sum", "CR")),  # the id
+        ("p", "Date of largest credit", "date", None),  # the single largest row's date
+        ("p", "Fecha de mayor retiro", "date", None),
+        ("p", "Period with highest balance", "text", None),  # no direction
+        ("p", "Highest inflow", "text", None),  # no period word
+        ("p", "Highest inflow period", "currency", ("top", "CR")),  # an amount: the top row
+    ],
+)
+async def test_the_period_with_the_highest_flow_is_computed_not_extracted(fid, label, typ, want):
+    from doc_intel.templates.ir_builder import derivation_intent
+
+    f = _typed_field(fid, label, typ)
+    assert derivation_intent(f) == want
+    got = await _modes((fid, label, typ, "", "Slide 3"))
+    assert (got[fid] == "derived") == (want is not None)
+
+
+async def test_a_period_word_in_the_context_only_is_no_peak_period():
+    from doc_intel.templates.ir_builder import derivation_intent
+
+    f = _typed_field("p", "Highest inflow", "text").model_copy(
+        update={"context": "Day with highest inflow"}
+    )
+    assert derivation_intent(f) is None
 
 
 async def test_a_category_grid_with_text_typed_amounts_is_retyped_and_derived():
@@ -1593,3 +1629,26 @@ async def test_a_numbered_grid_takes_the_ranking_heading_above_its_column_labels
     assert got["payment_amount_2"].section_path[-1] == "LARGEST PAYMENTS"
     assert got["receipt_date_1"].section_path[-1] == "LARGEST RECEIPTS"
     assert derivation_intent(got["payment_amount_2"]) == ("top", "DR")
+
+
+@pytest.mark.parametrize(
+    ("fid", "label", "typ", "want"),
+    [
+        ("highest_spending_category", "Highest Spending Category", "text", ("group_sum", "DR")),
+        ("top_income_category", "Top income category", "text", ("group_sum", "CR")),
+        ("most_frequent_category", "Most Frequent Category", "text", ("group_count", None)),
+        ("categoria_comun", "Categoría más común", "text", ("group_count", None)),
+        ("category_1", "Category 1", "text", None),  # numbered: the ranking path, unchanged
+        ("p", "Most frequent supplier", "text", None),  # no category word
+        ("p", "Most recent category", "text", None),  # "most" alone ranks nothing
+    ],
+)
+async def test_an_unnumbered_top_category_slot_is_computed(fid, label, typ, want):
+    from doc_intel.templates.ir_builder import derivation_intent, is_top_category
+
+    f = _typed_field(fid, label, typ)
+    assert is_top_category(f) is (want is not None)
+    if want is not None:
+        assert derivation_intent(f) == want
+    got = await _modes((fid, label, typ, "OBSERVED PATTERNS", "Slide 8"))
+    assert (got[fid] == "derived") == (want is not None)

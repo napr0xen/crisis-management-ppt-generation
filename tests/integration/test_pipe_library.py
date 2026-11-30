@@ -38,7 +38,7 @@ pytestmark = [
     pytest.mark.usefixtures("empty_queue", "fast_poll", "one_ir_batch", "clean_library"),
 ]
 
-CHUNK_ID = re.compile(r"\[([0-9a-f-]{36}) \|")
+CHUNK_ID = re.compile(r"\[(d?\d*c\d+|[0-9a-f-]{36}) \|")
 
 
 class ScriptedLLM:

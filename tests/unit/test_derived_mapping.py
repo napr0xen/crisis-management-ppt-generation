@@ -439,6 +439,79 @@ async def test_intent_that_breaks_the_binding_fails_closed():
     assert r.status == "missing" and r.value is None
 
 
+def _day_hit(rows):
+    """A statement table of (date, amount) rows; the binder never names a group column."""
+    cells = [
+        dict(zip(STMT_HEADERS, (d, d, f"Row {n}", a, "0,00"), strict=True))
+        for n, (d, a) in enumerate(rows, 1)
+    ]
+    lines = ["| " + " | ".join(c.values()) + " |" for c in cells]
+    hit = _stmt_hit()
+    text = (
+        "| " + " | ".join(STMT_HEADERS) + " |\n| --- | --- | --- | --- | --- |\n" + "\n".join(lines)
+    )
+    rows_ = [TableRow(id=f"T1-R{n:02d}", cells=c) for n, c in enumerate(cells, 1)]
+    return hit.model_copy(update={"text": text, "rows": rows_})
+
+
+PEAK = [
+    ("2026-01-02", "10.000,00 CR"),  # the largest single credit
+    ("2026-01-03", "6.000,00 CR"),
+    ("2026-01-03", "5.000,00 CR"),  # but this day's credits sum higher
+    ("2026-01-04", "30.000,00 DR"),
+]
+
+
+@pytest.mark.parametrize("expected_type", ["text", "date"])
+async def test_the_period_with_the_highest_inflow_is_the_day_whose_rows_sum_highest(expected_type):
+    f = _named(
+        "period_with_highest_inflow", "Period with Highest Inflow", "", expected_type=expected_type
+    )
+    r = await map_field(CTX, f, [DOC], Retr([_day_hit(PEAK)]), FakeLLM(_amount(op="top")))
+    assert (r.status, str(r.value)) == ("populated", "2026-01-03")
+    assert [e.row_id for e in r.evidence] == ["T1-R02", "T1-R03"]  # that day's credit rows
+    out = _named(
+        "period_with_highest_outflow", "Period with Highest Outflow", "", expected_type="text"
+    )
+    r = await map_field(CTX, out, [DOC], Retr([_day_hit(PEAK)]), FakeLLM(_amount(op="sum")))
+    assert (r.status, r.value) == ("populated", "2026-01-04")
+
+
+async def test_a_tied_peak_period_is_missing():
+    f = _named("period_with_highest_inflow", "Period with Highest Inflow", "", expected_type="text")
+    tie = [("2026-01-02", "5.000,00 CR"), ("2026-01-03", "5.000,00 CR")]
+    r = await map_field(CTX, f, [DOC], Retr([_day_hit(tie)]), FakeLLM(_amount(op="top")))
+    assert (r.status, r.value) == ("missing", None)
+
+
+async def test_the_top_category_is_the_transaction_type_not_the_counterparty():
+    by_sum = _named(
+        "highest_spending_category", "Highest Spending Category", "", expected_type="text"
+    )
+    bind = _amount(op="top", group_by="Description", group_sep=" · ")
+    r = await map_field(CTX, by_sum, [DOC], Retr([_stmt_hit()]), FakeLLM(bind))
+    assert (r.status, r.value) == ("populated", "Rent")  # the DR type with the highest sum
+    by_count = _named("most_frequent_category", "Most Frequent Category", "", expected_type="text")
+    count = _bind(op="sum", column="Description", group_by="Description")
+    r = await map_field(CTX, by_count, [DOC], Retr([_stmt_hit()]), FakeLLM(count))
+    assert (r.status, r.value) == ("populated", "Transfer received")  # 3 rows, all directions
+
+
+async def test_a_tied_top_category_is_missing():
+    f = _named("most_frequent_category", "Most Frequent Category", "", expected_type="text")
+    hit = _day_hit(
+        [
+            ("2026-01-02", "3,00 CR"),
+            ("2026-01-02", "7,00 CR"),
+            ("2026-01-03", "4,00 CR"),
+            ("2026-01-03", "9,00 CR"),
+        ]
+    )  # two rows per day: a tie
+    count = _bind(op="group_count", column="Transaction amount", group_by="Booking date")
+    r = await map_field(CTX, f, [DOC], Retr([hit]), FakeLLM(count))
+    assert (r.status, r.value) == ("missing", None)
+
+
 def _typed_hit(header):
     return _hit(text=TEXT.replace("Amount", header), headers=("Item", header))
 

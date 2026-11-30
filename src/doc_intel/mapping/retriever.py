@@ -13,6 +13,7 @@ from doc_intel.embeddings.reranker import BGEReranker
 from doc_intel.embeddings.schemas import Embedder, Hit
 from doc_intel.ingestion.pipeline import count_tokens
 from doc_intel.mapping.derived import row_lines
+from doc_intel.mapping.verifier import chunk_refs
 from doc_intel.vector.qdrant_store import QdrantStore, chunk_id
 
 log = structlog.get_logger()
@@ -24,15 +25,22 @@ def _inline(s: str) -> str:
     return " ".join(s.translate(str.maketrans("[]|", "   ")).split())
 
 
-def format_hit(hit: Hit) -> str:
-    """A chunk as shown to the LLM: header `[chunk_id | filename | page | section]`, then text."""
+def format_hit(hit: Hit, ref: str | None = None) -> str:
+    """A chunk as shown to the LLM: header `[chunk_id | filename | page | section]`, then text.
+    `ref` is the short id a mapping prompt shows instead of the UUID (`chunk_refs`)."""
     page = hit.page_number if hit.page_number is not None else "-"
     section = _inline(hit.section_heading or "") or "-"
-    header = f"[{hit.chunk_id} | {_inline(hit.filename)} | p.{page} | {section}]"
+    header = f"[{ref or hit.chunk_id} | {_inline(hit.filename)} | p.{page} | {section}]"
     lines = hit.text.split("\n")
     if by_id := row_lines(hit):
         lines[2:] = [f"[{i}] {ln}" for i, ln in by_id.items()]
     return f"{header}\n" + "\n".join(lines)
+
+
+def format_hits(hits: list[Hit]) -> str:
+    """The chunks of one mapping prompt, each under its short ref (`chunk_refs`)."""
+    refs = chunk_refs(hits)
+    return "\n\n".join(format_hit(h, refs[h.chunk_id]) for h in hits)
 
 
 _WORDS = re.compile(r"\w+")
@@ -109,6 +117,11 @@ class Retriever:
         """Dense+sparse query -> tenant-filtered RRF top `k` -> reranked or fused top `top_n`."""
         embedding = await self._embedder.embed_query(query)
         hits = await self._store.hybrid_search(ctx, embedding, document_ids=document_ids, limit=k)
+        # equal scores come back in random point-id order: break ties the same way every run
+        rank = {d: i for i, d in enumerate(document_ids or [])}
+        hits = sorted(
+            hits, key=lambda h: (-h.score, rank.get(h.document_id, len(rank)), h.chunk_index or 0)
+        )
         if self._reranker is None:
             return hits[:top_n]
         return await asyncio.to_thread(self._reranker.rerank, query, hits, top_n)
@@ -117,9 +130,11 @@ class Retriever:
         """Every table chunk of the documents (derived slots read whole tables, not top-k)."""
         return await self._store.table_chunks(ctx, document_ids)
 
-    async def opening(self, ctx: TenantContext, document_ids: list[UUID], n: int = 2) -> list[Hit]:
+    async def opening(self, ctx: TenantContext, document_ids: list[UUID], n: int = 3) -> list[Hit]:
         """The first `n` chunks of each document (title, author, date usually sit there), documents
         in the given order, chunks by index."""
+        # shortcut: the first 3 chunks hold the front matter (title page + document-control
+        # table), upgrade to a token budget if a long title page pushes it further
         found = await self._store.retrieve(
             ctx, [chunk_id(d, i) for d in document_ids for i in range(n)]
         )

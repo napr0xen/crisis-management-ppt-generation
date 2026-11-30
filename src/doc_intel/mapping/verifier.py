@@ -4,6 +4,7 @@ import re
 import unicodedata
 from datetime import date
 from decimal import Decimal
+from uuid import UUID
 
 from doc_intel.embeddings.schemas import Hit
 
@@ -75,16 +76,40 @@ def normalize(s: str) -> str:
     return _WS.sub(" ", unicodedata.normalize("NFKC", s).casefold().translate(_PUNCT)).strip()
 
 
+def chunk_refs(hits: list[Hit]) -> dict[UUID, str]:
+    """The short stable ref the prompt shows for each hit: `c<index>` when the hits are of one
+    document, `d<k>c<index>` (k: the document's order of first appearance) when of several, the
+    UUID for a chunk without an index. A random document id never reaches the model."""
+    docs = list(dict.fromkeys(h.document_id for h in hits))
+    return {
+        h.chunk_id: str(h.chunk_id)
+        if h.chunk_index is None
+        else (
+            f"c{h.chunk_index}"
+            if len(docs) == 1
+            else f"d{docs.index(h.document_id) + 1}c{h.chunk_index}"
+        )
+        for h in hits
+    }
+
+
+def find_hit(hits: list[Hit], cited: str) -> Hit | None:
+    """The hit of `hits` an LLM-written chunk id names, as its ref or its UUID (any case or
+    spacing); None for any other id, so a quote is never checked against an unretrieved chunk."""
+    key = "".join(cited.split()).lower()
+    refs = chunk_refs(hits)
+    return next(
+        (h for h in hits if key in (str(h.chunk_id).lower(), refs[h.chunk_id].lower())), None
+    )
+
+
 def verify_quote(hits: list[Hit], chunk_id: str, quote: str) -> Hit | None:
     """The cited hit iff `chunk_id` is one of `hits` and its text contains the quote."""
     q = normalize(quote)
     if len(q) < MIN_QUOTE_CHARS:
         return None
-    cited = chunk_id.strip().lower()
-    for hit in hits:
-        if str(hit.chunk_id) == cited:
-            return hit if q in normalize(hit.text) else None
-    return None
+    hit = find_hit(hits, chunk_id)
+    return hit if hit is not None and q in normalize(hit.text) else None
 
 
 def _loose(s: str) -> tuple[str, list[int]]:

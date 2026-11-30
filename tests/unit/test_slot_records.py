@@ -144,7 +144,7 @@ async def test_the_tile_query_joins_every_label_once_with_the_path(name):
     retriever = FakeRetriever([hit])
     await map_fields(CTX, fields, DOCS, retriever, FakeLLM(_reply(hit, sentences, rows)))
     labels = " ".join(s[0] for s in TILES[name][0])
-    assert retriever.calls[0][1] == f"{labels} (Slide 3 > Log)"
+    assert retriever.calls[0][1] == f"{labels} (Log)"  # the slide name is no query text
     # a trailing slot number is dropped, repeats collapse, and a shared context prefixes it
     odd = [
         _slot("a", "[Value 1]", card="1.1", label="Value 1", context="Spend"),
@@ -154,7 +154,7 @@ async def test_the_tile_query_joins_every_label_once_with_the_path(name):
     ]
     retriever = FakeRetriever([hit])
     await map_fields(CTX, odd, DOCS, retriever, FakeLLM("bad", "worse"))
-    assert retriever.calls[0][1] == "Spend: Value Note (Slide 3 > Log)"
+    assert retriever.calls[0][1] == "Spend: Value Note (Log)"
 
 
 async def test_generic_first_slots_do_not_hide_the_descriptive_labels_from_the_query():

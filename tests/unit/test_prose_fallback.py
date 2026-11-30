@@ -87,6 +87,16 @@ async def test_small_or_typed_slots_stay_strictly_not_found(field):
     assert len(llm.calls) == 1
 
 
+@pytest.mark.parametrize("slot_type", ["date_period", "entity_name"])
+async def test_a_period_or_a_name_in_a_wide_box_is_never_written(slot_type):
+    hit = _hit(DOMAINS["museum"]["text"])
+    llm = FakeLLM(NOT_FOUND)
+    field = _prose(fit=60).model_copy(update={"slot_type": slot_type})
+    r = await map_field(CTX, field, DOCS, FakeRetriever([hit]), llm)
+    assert (r.status, r.missing_reason) == ("missing", "not_found_by_llm")
+    assert len(llm.calls) == 1
+
+
 async def test_a_prose_slot_with_a_verified_value_is_never_synthesized():
     d = DOMAINS["museum"]
     hit = _hit(d["text"])
@@ -260,3 +270,11 @@ async def test_without_thinking_the_paraphrase_follows_the_failed_pass(d):
     r = await map_field(CTX, _prose(), DOCS, FakeRetriever([hit]), llm)
     assert (r.status, r.value) == ("populated", d["items"][0])
     assert _systems(llm) == [load_prompt("field_extract"), load_prompt("field_synthesis")]
+
+
+@pytest.mark.parametrize("slot_type", ["date_period", "entity_name"])
+def test_prose_is_false_for_a_period_or_a_name_whatever_the_box(slot_type):
+    from doc_intel.mapping.engine import _prose as is_prose
+
+    wide = _prose(fit=200).model_copy(update={"slot_type": slot_type})
+    assert not is_prose(wide) and is_prose(_prose(fit=200))

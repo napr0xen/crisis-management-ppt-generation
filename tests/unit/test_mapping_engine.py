@@ -10,6 +10,7 @@ from doc_intel.core.tenancy import TenantContext
 from doc_intel.embeddings.schemas import Hit
 from doc_intel.llm.gateway import LLMError
 from doc_intel.mapping.engine import (
+    _check_slot_roles,
     field_query,
     map_field,
     map_fields,
@@ -123,7 +124,21 @@ Q2 = "15,400 customers lost power"
 
 
 def test_field_query():
-    assert field_query(_field()) == "Customers — Affected customers (Slide 1 > Impact)"
+    assert field_query(_field()) == "Customers — Affected customers (Impact)"
+
+
+def test_field_query_drops_shape_names_but_keeps_every_other_heading():
+    f = _field().model_copy(
+        update={
+            "section_path": ["slide 2", "Text Box 14", "Content Placeholder 3", "Risks", "Table"]
+        }
+    )
+    assert field_query(f) == "Customers — Affected customers (Risks)"
+    only = _field().model_copy(update={"section_path": ["Slide 1", "Oval 2"]})
+    assert field_query(only) == "Customers — Affected customers"
+    assert "Slide 1Text" not in field_query(_field())
+    named = _field().model_copy(update={"section_path": ["Slide 1", "Rectangle Risks"]})
+    assert "Rectangle Risks" in field_query(named)  # only a bare shape name is noise
 
 
 def test_field_query_is_bounded():
@@ -273,7 +288,11 @@ class _DocStore:
         self.ranked = ranked
 
     async def hybrid_search(self, ctx, query, *, document_ids=None, element_type=None, limit=20):
-        return [self.by_index[i] for i in self.ranked][:limit]
+        scored = (  # the rank is in the score: ties are ordered by chunk index
+            self.by_index[i].model_copy(update={"score": 1 - k / 100})
+            for k, i in enumerate(self.ranked)
+        )
+        return list(scored)[:limit]
 
     async def retrieve(self, ctx, ids):
         return [h for h in self.by_index.values() if h.chunk_id in ids]
@@ -291,8 +310,8 @@ async def test_top_hit_late_in_the_document_survives_the_token_budget(window, mo
     llm = FakeLLM(NOT_FOUND)
     await map_field(CTX, _field(), [doc], Retriever(FakeEmbedder(), store), llm)
     prompt = llm.calls[0][0][1]["content"]
-    assert str(chunk_id(doc, 40)) in prompt
-    assert sum(str(h.chunk_id) in prompt for h in store.by_index.values()) == 7
+    assert "[c40 |" in prompt  # the short ref, never the random-per-run UUID
+    assert sum(f"[c{h.chunk_index} |" in prompt for h in store.by_index.values()) == 7
 
 
 def test_field_query_includes_context_when_present():
@@ -863,7 +882,7 @@ async def _box(fields, *replies):
     return out, llm
 
 
-HOLDER, BANK = _slot_field("holder", "Account Holder"), _slot_field("bank", "Bank Name")
+HOLDER, BANK = _slot_field("holder", "Account Holder"), _slot_field("bank", "Branch Name")
 
 
 async def test_slot_roles_demote_the_slot_the_quote_does_not_state():
@@ -875,6 +894,158 @@ async def test_slot_roles_demote_the_slot_the_quote_does_not_state():
     )
     assert out["bank"].checked_documents == DOCS
     assert len(llm.calls) == 3  # one batch, one role check, one role retry
+
+
+def _grid_results(etype, value, quotes):
+    """Typed slots of one grid column (own anchors), each with its own verified quote."""
+    fields, results = [], {}
+    for i, quote in enumerate(quotes, 2):
+        hit = _hit(quote)
+        f = _slot_field(f"r{i}", f"Debit {i}", f"pptx:s1:sp{i}", etype)
+        fields.append(f)
+        results[f.field_id] = resolve(f, [hit], _ext(_cand(value, (hit, quote))), DOCS)
+    return fields, results
+
+
+async def test_grid_dates_stated_once_per_row_are_not_role_checked():
+    rows = [f"| {n} | 27 junio 2022 | Debit |" for n in (1, 2, 3)]
+    fields, results = _grid_results("date", "27 junio 2022", rows)
+    llm = FakeLLM()
+    await _check_slot_roles(llm, fields, results, {})
+    assert llm.calls == [] and {r.status for r in results.values()} == {"populated"}
+
+
+async def test_one_amount_copied_into_two_rows_but_stated_once_is_still_checked():
+    quote = "| 1 | 1.234,50 | Debit |"
+    fields, results = _grid_results("currency", "1.234,50", [quote, quote])
+    llm = FakeLLM('{"about": "Debit 2", "slots": [1]}')
+    await _check_slot_roles(llm, fields, results, {})
+    assert len(llm.calls) == 1 and results["r3"].status == "missing"
+
+
+async def test_one_date_copied_into_every_row_but_stated_once_is_still_checked():
+    quote = "| 1 | 27 junio 2022 | Debit |"
+    fields, results = _grid_results("date", "27 junio 2022", [quote, quote])
+    llm = FakeLLM('{"about": "Debit 2", "slots": [1]}')
+    await _check_slot_roles(llm, fields, results, {})
+    assert len(llm.calls) == 1
+
+
+def _phrase_results(slots, value="A collection of procurement close-out material"):
+    """Text slots `(id, label, context)` of one slide, each on its own anchor, one phrase each."""
+    fields, results = [], {}
+    for i, (fid, label, ctx) in enumerate(slots, 2):
+        hit = _hit(f"{value} for the review.")
+        f = _slot_field(fid, label, f"pptx:s1:sp{i}").model_copy(update={"context": ctx})
+        fields.append(f)
+        results[fid] = resolve(f, [hit], _ext(_cand(value, (hit, f"{value} for the review"))), DOCS)
+    return fields, results
+
+
+async def test_one_phrase_in_two_roles_of_one_slide_gets_one_role_check():
+    fields, results = _phrase_results(
+        [("title", "Presentation Title", "COVER"), ("sub", "Scope of Review", "COVER")]
+    )
+    llm = FakeLLM('{"about": "Presentation Title", "slots": [1]}')
+    rejected = await _check_slot_roles(llm, fields, results, {})
+    assert len(llm.calls) == 1 and list(rejected) == ["sub"]
+
+
+async def test_short_categorical_values_of_differently_labelled_slots_are_not_role_checked():
+    fields, results = _phrase_results(
+        [
+            ("a", "Supply continuity level", "RISK 1"),
+            ("b", "Single source dependency level", "RISK 2"),
+        ],
+        "High",
+    )
+    llm = FakeLLM()
+    await _check_slot_roles(llm, fields, results, {})
+    assert llm.calls == [] and {r.status for r in results.values()} == {"populated"}
+
+
+async def test_a_status_column_repeating_one_phrase_is_not_role_checked():
+    fields, results = _phrase_results(
+        [(f"s{i}", f"Status {i}", "Status") for i in (1, 2, 3)], "On track"
+    )
+    llm = FakeLLM()
+    await _check_slot_roles(llm, fields, results, {})
+    assert llm.calls == [] and {r.status for r in results.values()} == {"populated"}
+
+
+async def test_cards_with_different_captions_sharing_a_value_are_still_role_checked():
+    cards = [
+        _slot_field(f"v{i}", f"Value {i}").model_copy(update={"context": f"CARD {i}"})
+        for i in (1, 2)
+    ]
+    yes = [json.dumps({"checks": [{"about": f"CARD {i}", "match": True}]}) for i in (1, 2)]
+    out, _ = await _box(cards, _box_batch(2), *yes, '{"about": "CARD 1", "slots": [1]}', NOT_FOUND)
+    assert out["v1"].status == "populated" and out["v2"].status == "missing"
+
+
+def _card_results(slides):
+    """Two text card slots (own anchors, own captions) holding one figure written two ways."""
+    hit = _hit("Savings delivered AED 3.84m this quarter.")
+    fields, results = [], {}
+    for i, (slide, value) in enumerate(zip(slides, ("3.84m", "AED 3.84m"), strict=True), 2):
+        f = _slot_field(f"value_{i}", f"Value {i}", f"pptx:s1:sp{i}", slide=slide)
+        fields.append(f.model_copy(update={"card": f"1.{i}", "context": f"CAPTION {i}"}))
+        results[f.field_id] = resolve(
+            f,
+            [hit],
+            _ext(_cand(value, (hit, f"{'AED ' if value == '3.84m' else ''}{value} this quarter"))),
+            DOCS,
+        )
+    return fields, results
+
+
+async def test_card_values_restating_one_figure_on_one_slide_get_one_role_check():
+    fields, results = _card_results((1, 1))
+    llm = FakeLLM('{"about": "CAPTION 2", "slots": [1]}')
+    rejected = await _check_slot_roles(llm, fields, results, {})
+    assert len(llm.calls) == 1 and list(rejected) == ["value_3"]
+    assert (results["value_2"].status, results["value_3"].status) == ("populated", "missing")
+
+
+def test_a_card_figure_key_tells_what_is_counted_but_not_the_currency_or_magnitude():
+    from doc_intel.mapping.engine import _figure_key
+
+    assert _figure_key("3.84m") == _figure_key("AED 3.84m")
+    assert _figure_key("3 incidents") != _figure_key("3 actions")
+    assert _figure_key("3 incidents") == _figure_key("3 Incidents")
+    assert _figure_key("Top 5 suppliers") is None
+
+
+async def test_cards_counting_different_things_are_not_one_role_check_group(monkeypatch):
+    """ "3 incidents" and "3 actions" share a number only: a group holds what is counted alike."""
+    import doc_intel.mapping.engine as engine
+
+    seen = []
+
+    async def spy(llm, group, value, evidence):
+        seen.append([f.field_id for f in group])
+        return {f.field_id for f in group}
+
+    monkeypatch.setattr(engine, "check_roles", spy)
+    fields, results = [], {}
+    for i, value in enumerate(("3 incidents", "3 actions", "3 actions"), 2):
+        hit = _hit(f"Open items: {value}.")
+        f = _slot_field(f"v{i}", f"Value {i}", f"pptx:s1:sp{i}").model_copy(
+            update={"card": f"1.{i}", "context": f"CAPTION {i}"}
+        )
+        fields.append(f)
+        results[f.field_id] = resolve(
+            f, [hit], _ext(_cand(value, (hit, f"Open items: {value}"))), DOCS
+        )
+    await _check_slot_roles(FakeLLM(), fields, results, {})
+    assert seen == [["v3", "v4"]]  # the two "3 actions" cards; "3 incidents" is no member
+
+
+async def test_the_same_figure_on_cards_of_different_slides_is_not_role_checked():
+    fields, results = _card_results((1, 2))
+    llm = FakeLLM()
+    await _check_slot_roles(llm, fields, results, {})
+    assert llm.calls == [] and {r.status for r in results.values()} == {"populated"}
 
 
 async def test_slot_roles_keep_every_slot_the_llm_confirms():
@@ -907,7 +1078,7 @@ async def test_slot_roles_not_asked_for_other_anchors_or_same_label():
 
 
 async def test_slot_roles_demotion_reaches_a_shared_copy_on_another_slide():
-    copy = _slot_field("bank_copy", "Bank Name", slide=2)
+    copy = _slot_field("bank_copy", "Branch Name", slide=2)
     out, llm = await _box([HOLDER, BANK, copy], _box_batch(2), ROLES_HOLDER, NOT_FOUND)
     assert len(llm.calls) == 3  # one batch, one role check, one role retry
     assert out["holder"].status == "populated"
@@ -1107,3 +1278,46 @@ def test_period_copies_share_one_answer_across_slide_headings():
     assert shared_facts([t1, t2]) == {}
     other = _ctx_field("d", "pptx:s2:sp8", "Outpatient clinic", "[Count]")
     assert share_key(other) != share_key(other.model_copy(update={"context": "Emergency"}))
+
+
+def _cards(values):
+    """One card slot per value (one record each), each with its own verified quote."""
+    group, results = [], {}
+    for i, value in enumerate(values, 1):
+        hit = _hit(f"Target award: {value} for the contract.")
+        f = _slot_field(f"v{i}", f"Month {i}", f"pptx:s1:sp{i}").model_copy(
+            update={"card": f"1.{i}"}
+        )
+        group.append([f])
+        quote = f"Target award: {value} for the contract"
+        results[f.field_id] = resolve(f, [hit], _ext(_cand(value, (hit, quote))), DOCS)
+    return group, results
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("November 2026", "December 2026", "January 2027"),
+        ("Nov 2026", "Dec 2026"),
+        ("noviembre de 2026", "diciembre de 2026"),
+        ("Q3 2026", "Q4 2026"),
+        ("2026-11-01", "2026-12-01"),
+        ("14 junio 2022", "21 junio 2022"),
+    ],
+)
+def test_a_month_year_or_date_is_no_figure_shared_between_cards(values):
+    from doc_intel.mapping.engine import _shared_figures
+
+    group, results = _cards(values)
+    out = _shared_figures(group, results)
+    assert {r.status for r in out.values()} == {"populated"}
+
+
+def test_a_real_figure_in_two_cards_is_still_partial():
+    from doc_intel.mapping.engine import _same_figure, _shared_figures
+
+    group, results = _cards(("3.84m", "AED 3.84m"))
+    out = _shared_figures(group, results)
+    assert {r.status for r in out.values()} == {"partial"}
+    assert _same_figure("3.84m", "AED 3.84m")
+    assert not _same_figure("November 2026", "December 2026")

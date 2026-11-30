@@ -226,7 +226,8 @@ async def test_a_text_caption_holding_a_figure_is_dropped_and_keeps_its_template
     ]
     one = _records_reply([(1, ["AED 55.3m", "AED 58.6m"], [(hit, quote)])])
     two = _records_reply([(1, ["AED 55.3m", ""], [(hit, quote)])])
-    llm = FakeLLM(one, two, *[two] * 4)
+    roles = '{"about": "Total spend", "slots": [1]}'  # both cards hold one figure: role check
+    llm = FakeLLM(one, two, *[two] * 4, roles, _records_reply([], True))
     results = await map_fields(CTX, tiles, DOCS, FakeRetriever([hit]), llm)
     assert (results["n1"].value, results["n1"].provenance) == ("Total spend", "template")
 
@@ -278,3 +279,31 @@ async def test_a_card_value_its_record_leaves_missing_is_mapped_alone_with_its_c
 
 def test_a_title_slot_takes_the_documents_own_title():
     assert "the document's own title" in load_prompt("slot_values")
+
+
+@pytest.mark.parametrize(
+    "caption, dropped",
+    [
+        ("6.4% of addressable spend; 104% of YTD target", True),
+        ("13.6 working days", True),
+        ("AED 1,250 saved", True),
+        ("Top 5 suppliers", False),
+        ("FY2025 savings", False),
+    ],
+)
+async def test_a_card_caption_holding_a_percent_decimal_or_amount_is_dropped(caption, dropped):
+    quote = f"Savings delivered AED 55.3m ({caption}); the eligible base is AED 58.6m."
+    hit = _hit(quote)
+    tiles = [
+        _slot("v1", "[Value 1]", card="1.1", context="Savings delivered"),
+        _slot("n1", "[Savings delivered]", card="1.1"),
+        _slot("v2", "[Value 2]", card="1.2", context="Eligible base"),
+        _slot("n2", "[Eligible base]", card="1.2"),
+    ]
+    one = _records_reply([(1, ["AED 55.3m", caption], [(hit, quote)])])
+    two = _records_reply([(1, ["AED 58.6m", ""], [(hit, quote)])])
+    roles = '{"about": "Savings delivered", "slots": [1]}'
+    llm = FakeLLM(one, two, *[two] * 6, roles, _records_reply([], True))
+    results = await map_fields(CTX, tiles, DOCS, FakeRetriever([hit]), llm)
+    assert (results["n1"].provenance == "template") is dropped
+    assert (results["n1"].value == caption) is not dropped

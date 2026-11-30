@@ -37,7 +37,7 @@ from doc_intel.templates.schemas import (
 
 log = structlog.get_logger()
 
-IR_BUILDER_VERSION = 14  # bump when build_ir output changes, so library templates are re-extracted
+IR_BUILDER_VERSION = 16  # bump when build_ir output changes, so library templates are re-extracted
 
 # Logged ids must be structural: xlsx ids hold the sheet name, sdt ids the control's tag, and an
 # unknown anchor_id is free LLM text; anything else in quotes is logged as '?'.
@@ -859,6 +859,50 @@ def _is_largest(f: IRField) -> bool:
     )
 
 
+# shortcut: English/Spanish words only; a month or week label would need the dates bucketed, so
+# such a slot stays extractive, upgrade with date bucketing when a template asks for months.
+_PERIOD_WORDS = frozenset("period day periodo dia".split())
+_PEAK_WORDS = _LARGEST_WORDS | frozenset("peak maximum max pico maximo".split())
+
+
+def is_period_peak(f: IRField) -> bool:
+    """An un-numbered text/date slot naming the period with the highest inflow/outflow: the day
+    whose rows of that direction sum highest, so code computes it (a single big row's date is
+    not the answer)."""
+    words = _words(_names(f))[0]
+    return (
+        f.expected_type in ("text", "date")
+        and _slot_key(f) is None
+        and bool(_PERIOD_WORDS & _words((f.label, f.field_id))[0])  # never the context alone
+        and bool(_PEAK_WORDS & words)
+        and _direction(_names(f)) is not None
+    )
+
+
+# shortcut: English/Spanish words only, add words per language when a template needs them.
+_FREQUENT_WORDS = frozenset("frequent common often frecuente comun".split())
+
+
+def _top_category_op(f: IRField) -> str | None:
+    """`group_count` / `group_sum` for an un-numbered text slot naming the most frequent / largest
+    category: the source states no such label, code ranks the groups of one table."""
+    words = _words((f.label, f.field_id))[0]
+    if f.expected_type != "text" or _slot_key(f) is not None or not _GROUP_WORDS & words:
+        return None
+    if _FREQUENT_WORDS & words:
+        return "group_count"
+    return "group_sum" if _LARGEST_WORDS & words else None
+
+
+def is_top_category(f: IRField) -> bool:
+    return _top_category_op(f) is not None
+
+
+def ranks_first(f: IRField) -> bool:
+    """The slot is the first-ranked group of its table (the winning day or category)."""
+    return is_period_peak(f) or is_top_category(f)
+
+
 def derivation_intent(f: IRField) -> tuple[str, Literal["CR", "DR"] | None] | None:
     """(op, tag) a derived slot's names fix, or None: the binder still picks the table and the
     headers, code fixes what the slot means. A numbered slot's direction may come from its
@@ -876,6 +920,10 @@ def derivation_intent(f: IRField) -> tuple[str, Literal["CR", "DR"] | None] | No
         return "count", _direction((f.label, f.field_id))
     if _is_total(f):
         return "sum", _direction(_names(f))
+    if is_period_peak(f):
+        return "group_sum", _direction(_names(f))
+    if op := _top_category_op(f):
+        return op, _direction((f.label, f.field_id))
     if _is_largest(f):
         return "top", _direction(_names(f))
     return None
@@ -1061,6 +1109,7 @@ async def build_ir(
         if _names_net_movement(f)
         or _is_total(f)
         or _is_largest(f)
+        or ranks_first(f)
         or _is_count(f)
         or f.field_id in ranking
         else f

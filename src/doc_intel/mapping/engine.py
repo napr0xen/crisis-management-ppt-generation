@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from doc_intel.core.config import get_settings
 from doc_intel.core.tenancy import TenantContext
 from doc_intel.embeddings.schemas import Hit
+from doc_intel.ingestion.phrases import is_carry_forward
 from doc_intel.llm.gateway import (
     LLMClient,
     LLMError,
@@ -87,13 +88,16 @@ from doc_intel.mapping.schemas import (
 from doc_intel.mapping.verifier import (
     _NUMBER,
     MIN_QUOTE_CHARS,
+    MONTHS,
     TYPED_TYPES,
+    _date_spans,
     _number_spans,
     anchored_span,
     bound_labels,
     canonical_value,
     contradicts_direction,
     derived_in_quotes,
+    find_hit,
     is_amount,
     loose_span,
     normalize,
@@ -116,6 +120,8 @@ from doc_intel.templates.ir_builder import (
     _padded,
     _ranking_slots,
     derivation_intent,
+    is_period_peak,
+    ranks_first,
     slot_type,
 )
 from doc_intel.templates.ir_builder import (
@@ -348,9 +354,22 @@ def row_groups(fields: list[IRField]) -> list[list[list[IRField]]]:
     return sorted(groups, key=lambda g: min(order[f.field_id] for row in g for f in row))
 
 
+_SHAPE_NAME = re.compile(
+    r"(?i)(?:Slide|Text|TextBox|Text Box|Rectangle|Shape|Table|Group|Picture|Content Placeholder"
+    r"|Title|Subtitle|Placeholder|Oval|Freeform)\s*\d*"
+)
+
+
+def _query_path(section_path: Sequence[str]) -> str:
+    """The headings of a slot's path for a retrieval query: template shape and slide names
+    ("Slide 3", "Text Box 14") match no source text and only dilute it."""
+    kept = [p for p in section_path if not _SHAPE_NAME.fullmatch(p.strip())]
+    return f" ({' > '.join(kept)})" if kept else ""
+
+
 def field_query(field: IRField) -> str:
     field = bounded_field(field)  # template-derived text must not size the embedding query
-    query = f"{field.label} — {field.description} ({' > '.join(field.section_path)})"
+    query = f"{field.label} — {field.description}{_query_path(field.section_path)}"
     return f"{field.context}: {query}" if field.context else query
 
 
@@ -452,15 +471,21 @@ async def map_field(
 
 
 MIN_PROSE_CHARS = 40  # a slot this many characters wide holds a sentence, not a label or figure
-# shortcut: box size cannot tell a name in a wide box from prose, so it gets one (verified,
-# at most partial when weak) synthesis try too; upgrade with a prose signal from the IR.
+# A period or a name (`date_period`, `entity_name`) is a stated value, never written; any other
+# wide text box gets one (verified, at most partial when weak) synthesis try.
+# shortcut: box size cannot tell other labels in a wide box from prose, upgrade with a prose
+# signal from the IR.
 
 
 def _prose(field: IRField) -> bool:
     """A free-text slot sized for prose: its box fits (`fit_chars`) or allows (`max_chars`) a
     sentence. A slot of unknown size is not."""
     size = field.fit_chars or field.constraints.max_chars or 0
-    return field.expected_type in ("text", *_LISTS) and size >= MIN_PROSE_CHARS
+    return (
+        field.expected_type in ("text", *_LISTS)
+        and size >= MIN_PROSE_CHARS
+        and slot_type(field) not in ("date_period", "entity_name")
+    )
 
 
 async def _filled_by_synthesis(
@@ -520,10 +545,11 @@ def _escalation_reason(field: IRField, result: FieldMappingResult, hits: list[Hi
 
 def _near_cited(hits: list[Hit], extraction: LLMExtraction[Any]) -> list[Hit]:
     """The retrieved chunks the candidates cite and their neighbors, else every chunk."""
-    cited = {q.chunk_id.strip().lower() for c in extraction.candidates for q in c.quotes}
-    at = {(h.document_id, h.chunk_index) for h in hits if str(h.chunk_id) in cited}
+    found = [find_hit(hits, q.chunk_id) for c in extraction.candidates for q in c.quotes]
+    cited = {h.chunk_id for h in found if h is not None}
+    at = {(h.document_id, h.chunk_index) for h in hits if h.chunk_id in cited}
     beside = {(d, i + step) for d, i in at if i is not None for step in (-1, 1)}
-    near = [h for h in hits if str(h.chunk_id) in cited or (h.document_id, h.chunk_index) in beside]
+    near = [h for h in hits if h.chunk_id in cited or (h.document_id, h.chunk_index) in beside]
     return near or hits
 
 
@@ -550,7 +576,7 @@ def _quote_facts(hits: list[Hit], extraction: LLMExtraction[Any]) -> list[dict[s
     out = []
     for c in extraction.candidates:
         for q in c.quotes:
-            cited = next((h for h in hits if str(h.chunk_id) == q.chunk_id.strip().lower()), None)
+            cited = find_hit(hits, q.chunk_id)
             body = normalize(cited.text) if cited else ""
             words = re.findall(r"\w{4,}", normalize(q.quote))
             nums = _DIGITS.findall(q.quote)
@@ -971,7 +997,8 @@ def _with_intent(
         and not _real(table, bound.pick)
     ):
         bound = bound.model_copy(update={"pick": None})  # a number slot takes the ranked amount
-    resolved = resolve_columns(table, bound.model_copy(update={"op": op}), tag)
+    peak = is_period_peak(field) and op == "group_sum"
+    resolved = resolve_columns(table, bound.model_copy(update={"op": op}), tag, by_date=peak)
     if isinstance(resolved, str):
         return resolved
     bound = resolved
@@ -988,7 +1015,13 @@ def _with_intent(
             tag = "DR"
     else:
         tag = bound.tag  # no intent: the binder's own tag, as resolve_columns returned it
-    spec = bound.model_dump() | {"op": op, "tag": tag, "rank": None}
+    # shortcut: groups by the date cell (a day); a month/week label groups by day too, upgrade by
+    # bucketing dates when a template asks for months
+    spec = bound.model_dump() | {
+        "op": op,
+        "tag": tag,
+        "rank": 1 if ranks_first(field) and op in ("group_sum", "group_count") else None,
+    }
     picking = ("top", "argmax", "argmin", "lookup")
     for name, only in (
         ("minus", ("diff",)),
@@ -1068,7 +1101,7 @@ async def _derived(
     key: Hashable | None = None  # `top` is never shared: each slot picks its own cell
     if field.field_id in (shared.series if shared else {}):
         key = ("series", lead.field_id)
-    elif intent and intent[0] != "top" and not rank:
+    elif intent and intent[0] != "top" and not rank and not ranks_first(field):
         key = (*intent, _residual(field))
     memo = shared.bound.get(key) if shared and key is not None and not field.derivation else None
     unfiltered = False
@@ -1110,9 +1143,12 @@ async def _derived(
         table, spec, bind = bound
         if rank and _one_group(table, spec):
             # a ranked breakdown compares groups: a filter leaving one group is dropped by code,
-            # then shared like any unfiltered binding; the dropped filter makes it partial
+            # then shared like any unfiltered binding; the dropped filter makes it partial unless
+            # the slot's names fix the op, which the dropped filter restores
             log.info("derived_rejected", slot_id=field.field_id, code="where_one_group")
-            spec, unfiltered = spec.model_copy(update={"where": {}}), True
+            names = _padded(" ".join((field.label, field.context or "", *field.section_path)))
+            meant = any(_padded(v) in names for v in spec.where.values())  # the template names it
+            spec, unfiltered = spec.model_copy(update={"where": {}}), intent is None or meant
         out = run(table, spec)
         empty_where = out == "no_rows" and bool(spec.where)
         if out == "summary_row" or empty_where:  # one corrective re-binding
@@ -1220,7 +1256,7 @@ def _pools(hits: list[Hit], chunk_id: str) -> list[list[Hit]]:
     """Where a quote is looked for, nearest first: its cited hit and the retrieved chunks right
     before or after it, then every other retrieved hit (a small model copies a long chunk id
     wrong, or cites the best-scored chunk for a line of another). Never an unretrieved chunk."""
-    cited = next((h for h in hits if str(h.chunk_id) == chunk_id.strip().lower()), None)
+    cited = find_hit(hits, chunk_id)
     near = (
         []
         if cited is None
@@ -1540,6 +1576,52 @@ def _role_code(field: IRField, value: Any, quotes: list[str]) -> str | None:
     return None
 
 
+_PAGE_CARRY_CODE = "page_carry_balance"
+
+
+def _word_label(text: str) -> str:
+    return re.sub(r"[|]", " ", text)
+
+
+def _carry_label(label: str) -> bool:
+    return is_carry_forward(_word_label(label))
+
+
+def _page_carry_note(
+    field: IRField, hits: list[Hit], value: Any, evidence: list[Evidence]
+) -> str | None:
+    """An opening slot whose every stated place is a page-break carry-forward line, while a hit
+    states another amount under an opening/previous label of its own words: the note for the
+    retry, else None (no word-labelled opening, or the same amount, rejects nothing)."""
+    kind = field.expected_type
+    if kind not in ("number", "currency") or not _opening((field.label, field.context or "")):
+        return None
+    bound = _labels(value, kind, [e.quote for e in evidence])
+    if not bound or not all(_carry_label(b) for b in bound):
+        return None
+    mine = canonical_value(value, kind)
+    docs = {e.document_id for e in evidence}  # another document's opening is no rival
+    for hit in hits:
+        if hit.document_id not in docs:
+            continue
+        for line in hit.text.splitlines():
+            m = _NUMBER.search(line)
+            label = line[: m.start()] if m else ""
+            if (
+                m
+                and is_amount(m[0])
+                and _opening((_word_label(label),))
+                and not _carry_label(label)
+                and canonical_value(m[0], kind) not in (None, mine)
+            ):
+                return (
+                    f"{str(value)[:40]!r} is a balance carried or brought forward at a page "
+                    "break, not the period's opening balance; quote the line that labels the "
+                    "opening or previous balance, or reply not_found."
+                )
+    return None
+
+
 def _drop_running_balance(
     field: IRField, hits: list[Hit], found: list[tuple[Value, list[Evidence]]]
 ) -> list[tuple[Value, list[Evidence]]]:
@@ -1589,6 +1671,8 @@ def _slot_mismatch(field: IRField, value: Any) -> str | None:
     if kind not in ("date_period", "entity_name") or not isinstance(value, str):
         return None
     text = value.strip()
+    if len(text.split()) > (8 if kind == "date_period" else 12):
+        return SLOT_FORMAT[kind]  # a sentence is not a period or a name
     if kind == "date_period" and (_YEAR.fullmatch(text) or _convert(text, "date")):
         return None
     bare = "".join(c for c in text if unicodedata.category(c) != "Sc").strip()
@@ -1632,6 +1716,25 @@ _STALE = re.compile(
 )
 
 
+_STALE_REACH = 12  # words before the quote, in its sentence, that a marker may sit in
+_CLAUSE_END = re.compile(r"[.!?\n,;:]")
+
+
+def _stale_marked(hits: list[Hit], e: Evidence) -> bool:
+    """The quote holds a stale marker, or one stands within `_STALE_REACH` words before it in
+    the same clause of its chunk ("An earlier cover described the review as "X"")."""
+    if _STALE.search(e.quote):
+        return True
+    text = next((h.text for h in hits if h.chunk_id == e.chunk_id), "")
+    at = text.find(e.quote)
+    if at < 0:
+        return False
+    head = text[:at]
+    ends = list(_CLAUSE_END.finditer(head))
+    clause = head[ends[-1].end() :] if ends else head
+    return bool(_STALE.search(" ".join(clause.split()[-_STALE_REACH:])))
+
+
 def _rejection(
     field: IRField, hits: list[Hit], value: Any, evidence: list[Evidence]
 ) -> tuple[str, str] | None:
@@ -1647,6 +1750,17 @@ def _rejection(
         )
     if line := _slot_mismatch(field, value):
         return "slot_type_mismatch", f"{shown} does not fit this slot. {line}"
+    if (
+        slot_type(field) in ("date_period", "entity_name")
+        and isinstance(value, str)
+        and field.mode != "synthesis"
+        and not _extractive(field.expected_type, value, [e.quote for e in evidence])
+        and not value_in_quotes(value, "date", [e.quote for e in evidence])
+    ):
+        return "value_not_in_quote", (
+            f"{shown} is not written in its quotes; copy the name or period exactly from the line "
+            "that states it, or reply not_found."
+        )
     typed = field.expected_type in TYPED_TYPES  # a number or date is never contact details
     if isinstance(value, str) and not typed and _off_topic_contact(field, [value]):
         return "off_topic_contact", (
@@ -1658,7 +1772,7 @@ def _rejection(
         return "slot_rule", note
     quotes = [e.quote for e in evidence]
     label = isinstance(value, str) and len(value.split()) <= _MAX_LABEL_WORDS
-    if label and not typed and quotes and all(_STALE.search(q) for q in quotes):
+    if label and not typed and quotes and all(_stale_marked(hits, e) for e in evidence):
         return "stale_marked", (
             f"the source marks {shown} as earlier, draft or superseded; give the current value "
             "it states, or reply not_found."
@@ -1680,6 +1794,8 @@ def _rejection(
         note := _row_label_note(field, hits, value, evidence)
     ):
         return "row_label_mismatch", note
+    if note := _page_carry_note(field, hits, value, evidence):
+        return _PAGE_CARRY_CODE, note
     if field.expected_type in ("number", "currency", "date") and (
         code := _role_code(field, value, quotes)
     ):
@@ -1831,7 +1947,7 @@ def _group_query(group: list[list[IRField]]) -> str:
     labels = [bounded_field(f).label for row in group for f in row]
     names = [_TRAILING_NUMBER.sub("", label) or label for label in labels]
     joined = " ".join(dict.fromkeys(names))
-    query = f"{joined[:_MAX_QUERY_LABELS]} ({' > '.join(bounded_field(first).section_path)})"
+    query = f"{joined[:_MAX_QUERY_LABELS]}{_query_path(bounded_field(first).section_path)}"
     names = tuple(n for f in _flat(group) for n in (*f.section_path, f.field_id, f.context or ""))
     if hint := _DIRECTION_HINT.get(_direction((*labels, *names)) or ""):
         query += f" {hint}"  # paired grids (receipts / payments) on one slide must not collide
@@ -2398,10 +2514,48 @@ def _restates(text: str, numbers: set[Any]) -> bool:
     return canonical_value(text, "number") in numbers and _figure(text)
 
 
+# a percent, a decimal number or a currency amount: a measure's figure, never a caption's words
+# ("Top 5 suppliers" and "FY2025 savings" hold only a small integer or a year)
+_AMOUNT_IN_TEXT = re.compile(
+    r"\d\s*%|\d[.,]\d{1,2}(?!\d)|[$€£¥₹]\s*\d|\d\s*[$€£¥₹]|\b[A-Z]{3}\s?\d"
+)
+
+
+_MONTH_YEAR = re.compile(
+    rf"(?i)\b(?:{'|'.join(sorted(MONTHS, key=len, reverse=True))}|q[1-4])\.?\s+(?:de\s+)?\d{{4}}\b"
+)
+
+
+def _period(text: str) -> bool:
+    """`text` is a date, a month and year ("noviembre de 2026") or a quarter ("Q3 2026"): its year
+    is no figure."""
+    return canonical_value(text, "date") is not None or bool(_MONTH_YEAR.search(normalize(text)))
+
+
+def _number(text: str) -> Any:
+    """The one number `text` states, None for a period."""
+    return None if _period(text) else canonical_value(text, "number")
+
+
 def _figure(text: str) -> bool:
     """`text` is one number with at most one unit or currency word: a figure, not a name."""
+    if _period(text):
+        return False
     words = [w for w in _UNIT_WORD.findall(text) if w.casefold() not in _MAGNITUDES]
     return canonical_value(text, "number") is not None and len(words) <= 1
+
+
+def _figure_key(text: str) -> tuple[Any, frozenset[str]] | None:
+    """(number, what it counts) of a card's figure, else None: "3.84m" and "AED 3.84m" are one
+    figure, "3 incidents" and "3 actions" two (currency codes and magnitudes name no thing)."""
+    if not _figure(text):
+        return None
+    things = {
+        w.casefold()
+        for w in _UNIT_WORD.findall(text)
+        if w.casefold() not in _MAGNITUDES and not (w.isupper() and len(w) == 3)
+    }
+    return canonical_value(text, "number"), frozenset(things)
 
 
 def _same_figure(a: Value, b: Value) -> bool:
@@ -2475,7 +2629,10 @@ def _record_results(
         named = {g.context for g in row_fields if g.context and _SLOT.match(_token(g))}
         for j in [j for j, (v, _) in kept.items() if row_fields[j].card and types[i][j] == "text"]:
             caption = _token(row_fields[j]) in named  # the measure `[Value N]` took as context
-            if _restates(str(kept[j][0]), numbers) or (caption and _figure(str(kept[j][0]))):
+            text = str(kept[j][0])
+            if _restates(text, numbers) or (
+                caption and (_figure(text) or _AMOUNT_IN_TEXT.search(text))
+            ):
                 del kept[j]
                 _log_rejected(row_fields[j].field_id, ["caption_figure"])
                 results[row_fields[j].field_id] = _missing(
@@ -2540,11 +2697,11 @@ def _shared_figures(
             and row[j].card
             and (r := results.get(row[j].field_id)) is not None
             and r.status == "populated"
-            and canonical_value(str(r.value), "number") is not None
+            and _number(str(r.value)) is not None
         ]
         for r in cells:
-            n = canonical_value(str(r.value), "number")
-            if sum(canonical_value(str(o.value), "number") == n for o in cells) > 1:
+            n = _number(str(r.value))
+            if sum(_number(str(o.value)) == n for o in cells) > 1:
                 results[r.field_id] = r.model_copy(
                     update={
                         "status": "partial",
@@ -2760,11 +2917,20 @@ def _stated_times(n: int | float | str | None, evidence: list[Evidence]) -> int:
     """How often the distinct verified quotes state the number `n` (one text is counted once, and
     a quote inside another not again): a tracker line stating "3" for three stages fills three
     slots without any of them taking another's role."""
-    if n is None or isinstance(n, str):
+    if n is None:
         return 0
     quotes = {normalize(e.quote) for e in evidence}
     widest = [q for q in quotes if not any(q != o and q in o for o in quotes)]
+    if isinstance(n, str):  # an ISO date: the source writes a shared date on each row
+        return sum(len({m.span() for d, m in _date_spans(q) if d.isoformat() == n}) for q in widest)
     return sum(float(d) == float(n) for q in widest for d, _ in _number_spans(q, _NUMBER, False))
+
+
+def _one_column(group: list[IRField]) -> bool:
+    """Every slot has the same label once its slot number is dropped, and the same context: one
+    column in different rows, where text legitimately repeats ("On track")."""
+    stems = {re.sub(r"\s+", " ", re.sub(r"\d+", "", normalize(f.label))) for f in group}
+    return len(stems) == 1 and len({f.context for f in group}) == 1
 
 
 async def _check_slot_roles(
@@ -2790,8 +2956,15 @@ async def _check_slot_roles(
             and r.value is not None
             and f.mode != "derived"  # computed from rows, not a value one quote states
         ):
-            if f.expected_type == "text" and isinstance(r.value, str):
-                boxes.setdefault(("text", f.anchor_id, normalize(r.value)), []).append(f)
+            if f.expected_type == "text" and f.card and (fig := _figure_key(str(r.value))):
+                # a card's figure, in any form: one group per slide
+                boxes.setdefault(("card", _unit(f), *fig), []).append(f)
+            elif f.expected_type == "text" and isinstance(r.value, str):
+                # a 3 to 8 word phrase fills one role of its slide (High, On track legitimately
+                # repeat); shorter or longer text is checked within one box
+                words = len(r.value.split())
+                where = _unit(f) if 3 <= words <= _MAX_LABEL_WORDS else f.anchor_id
+                boxes.setdefault(("text", where, normalize(r.value)), []).append(f)
             elif f.expected_type in TYPED_TYPES:
                 # deck-wide: "$ 402.031,45" and 402031.45 are one number whatever the slide
                 n = canonical_value(r.value, f.expected_type)
@@ -2813,11 +2986,16 @@ async def _check_slot_roles(
             continue
         if only is not None and not any(f.field_id in only for f in group):
             continue
+        if group[0].expected_type == "text" and not group[0].card and _one_column(group):
+            continue
         evidence = list(
             {(e.chunk_id, e.quote): e for f in group for e in results[f.field_id].evidence}.values()
         )
-        number = canonical_value(results[group[0].field_id].value, group[0].expected_type)
-        if group[0].expected_type in _NUMERIC and _stated_times(number, evidence) >= len(group):
+        kind = "number" if group[0].expected_type == "text" else group[0].expected_type
+        number = canonical_value(results[group[0].field_id].value, kind)
+        if (group[0].expected_type in (*_NUMERIC, "date") or group[0].card) and _stated_times(
+            number, evidence
+        ) >= len(group):
             continue  # stated once per slot: a shared small figure, no collision
         reason: MissingReason = "evidence_failed_verification"
         try:
@@ -2830,6 +3008,7 @@ async def _check_slot_roles(
             roles = [bounded_field(f).label for f in group if f.field_id in keep]
             for f in group:
                 if f.field_id not in keep:
+                    log.info("slot_role_rejected", slot_id=f.field_id)  # code only
                     held = f"is the value of {', '.join(roles)}" if roles else "is not stated"
                     note = f"slot_role: {value} {held}, not of {bounded_field(f).label}."
                     rejected[f.field_id] = (results[f.field_id], note)
@@ -3141,6 +3320,7 @@ async def _map_fields(
                     by_fact[key] = results[f.field_id]
         if on_field:
             await on_field(len(results), "")
+    _sibling_values(fields, results)
     await _prose_fallback(ctx, fields, results, document_ids, retriever, llm, siblings)
     captions = {(_unit(f), f.card, _token(f)) for f in fields if f.card and _token(f)}
     for f in fields:  # a card's `[Value N]` its record missed: once alone, its caption as context
@@ -3154,11 +3334,41 @@ async def _map_fields(
     rejected = await _check_slot_roles(llm, fields, results, shared)
     ungrouped = [f for f in fields if f.field_id in rejected and f.field_id not in groups]
     await _retry_roles(ctx, ungrouped, fields, rejected, document_ids, retriever, llm, results)
+    _sibling_values(fields, results)  # a recovery pass may have refilled the loser
     _keyed_rows(fields, results)
     computed_statuses(fields, results)
     template_agenda(fields, results)
     template_captions(fields, results)
     return {f.field_id: results[f.field_id] for f in fields}
+
+
+# shortcut: English/Spanish words only, add words per language when a template needs them.
+_INSTITUTION = frozenset("bank institution issuer lender banco institucion entidad emisor".split())
+
+
+def _sibling_values(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """Two text slots of one unit holding the same value while exactly one label names the
+    issuing institution: the other slot (the account or product) is missing, the institution's
+    letterhead is not its name. Idempotent, so it is re-applied after the recovery passes."""
+    live = [f for f in fields if f.expected_type == "text"]
+    for i, a in enumerate(live):
+        for b in live[i + 1 :]:
+            ra, rb = results[a.field_id], results[b.field_id]
+            if (
+                _unit(a) != _unit(b)
+                or ra.status not in ("populated", "partial")
+                or rb.status not in ("populated", "partial")
+                or normalize(a.label) == normalize(b.label)
+                or normalize(str(ra.value)) != normalize(str(rb.value))
+            ):
+                continue
+            bank = [bool(_INSTITUTION & set(_padded(f.label).split())) for f in (a, b)]
+            loser = b if bank[0] else a
+            if bank[0] != bank[1] and results[loser.field_id].provenance == "rag":
+                _log_rejected(loser.field_id, ["sibling_value"])
+                results[loser.field_id] = _missing(
+                    loser, "evidence_failed_verification", results[loser.field_id].checked_documents
+                )
 
 
 def _template_fill(r: FieldMappingResult, value: str) -> FieldMappingResult:

@@ -27,7 +27,7 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-CHUNK_ID = re.compile(r"\[([0-9a-f-]{36}) \|")
+CHUNK_ID = re.compile(r"\[(d?\d*c\d+|[0-9a-f-]{36}) \|")
 PUBLIC = "http://127.0.0.1:8000"
 FILES = {"tpl": ("update.pptx", templates.pptx_template()), "src": ("sitrep.txt", CHUNK.encode())}
 

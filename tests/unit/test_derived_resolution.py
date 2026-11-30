@@ -5,7 +5,7 @@ import json
 
 from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.derived import Computed, compute, resolve_columns
-from doc_intel.mapping.engine import map_fields
+from doc_intel.mapping.engine import map_field, map_fields
 from doc_intel.templates.schemas import Derivation
 from tests.fakes import FakeLLM
 from tests.unit.test_derived import _d, _table
@@ -328,7 +328,7 @@ def test_a_delimited_label_column_beats_repeating_dates_when_the_binder_names_no
     assert _res(_table(plain), op="group_sum", column="Amt", group_by="Nope") == "group_ambiguous"
 
 
-async def test_a_ranked_breakdown_filtered_to_one_group_drops_the_filter_once_and_is_partial():
+async def test_a_ranked_breakdown_filtered_to_one_group_drops_the_filter_once():
     from tests.unit.test_category_fallback import _grid
 
     one = _bind(
@@ -341,7 +341,36 @@ async def test_a_ranked_breakdown_filtered_to_one_group_drops_the_filter_once_an
     out = await map_fields(CTX, _grid(3), [DOC], Retr([_stmt_hit()]), llm)
     assert len(llm.calls) == 1
     assert [out[f"category_{i}"].value for i in (1, 2, 3)] == ["Rent", "Card purchase", "Utilities"]
-    assert {r.status for r in out.values()} == {"partial"}
+    assert {r.status for r in out.values()} == {"populated"}  # the names fix the group_sum op
+
+
+async def test_a_dropped_one_group_filter_the_template_itself_names_stays_partial():
+    from tests.unit.test_derived_mapping import _named
+
+    one = _bind(
+        op="group_sum",
+        column="Transaction amount",
+        group_by="Description",
+        where={"Description": "Rent · Landlord"},
+    )
+    slot = _named("category_1", "Rent Landlord 1", "", ("Slide 6", "CATEGORY BREAKDOWN"), "text")
+    r = await map_field(CTX, slot, [DOC], Retr([_stmt_hit()]), FakeLLM(one), rank=1)
+    assert r.status == "partial"  # the filter was meaningful: the template names that group
+
+
+async def test_a_one_group_filter_dropped_for_a_slot_whose_names_fix_no_op_is_partial():
+    from tests.unit.test_derived_mapping import _named
+
+    one = _bind(
+        op="group_sum",
+        column="Transaction amount",
+        group_by="Description",
+        tag="DR",
+        where={"Description": "Rent · Landlord"},
+    )
+    slot = _named("item_1", "Item 1", "", ("Slide 6", "ITEMS"), "text")
+    r = await map_field(CTX, slot, [DOC], Retr([_stmt_hit()]), FakeLLM(one), rank=1)
+    assert (r.status, r.value) == ("partial", "Rent")
 
 
 async def test_a_filter_keeping_several_groups_is_kept():
@@ -355,3 +384,16 @@ async def test_a_filter_keeping_several_groups_is_kept():
     )
     out = await map_fields(CTX, _grid(2), [DOC], Retr([_stmt_hit()]), FakeLLM(two, two, two, two))
     assert out["category_1"].value == "Rent" and out["category_1"].status == "populated"
+
+
+def test_by_date_groups_by_the_first_date_column_and_fails_closed_without_one():
+    from doc_intel.mapping.derived import first_dated
+
+    dated = _table([{"Day": "2 June 2026", "Detail": "a", "Amt": "1,00 CR"}] * 2)
+    assert first_dated(dated) == "Day"
+    out = resolve_columns(dated, _d(op="group_sum", column="Amt", group_by="Detail"), None, True)
+    assert out.group_by == "Day"
+    plain = _table(MOSTLY)  # a delimited label column a category group would take
+    assert first_dated(plain) is None
+    got = resolve_columns(plain, _d(op="group_sum", column="Amt", group_by="Detail"), None, True)
+    assert got == "group_ambiguous"

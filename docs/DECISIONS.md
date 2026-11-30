@@ -364,3 +364,20 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 - Phase 38 follow-up: (1) a numbered pptx grid inherits the ranking heading above its column labels (`ir_builder._grid_headings`, slide geometry), so LARGEST RECEIPTS/PAYMENTS grids are ranked `top` slots even when the IR model writes shape names into `section_path`; (2) the binder's direction stated as a `where` on no header (`{"tag": "DR"}`) is folded into the tag, a contradicting one is `intent_mismatch`; (3) `exclude_rows` of the other direction than the tag are ignored (the tag drops those rows), a same-direction exclusion still fails `exclude_unverified`; (4) an intent-less `derived` balance slot is `extractive` (a stated figure, never a column aggregate). Rejected: netting `mixed_tags` (still a wrong figure for a balance), auto-dropping any unverified exclusion (a genuine row would change the k-th row). See system-design § 7.10.
 - Phase 39 (narrows ADR-007 for the deck's own words): a slot no source fills may take the template's own text, `partial`, `provenance = template`, no evidence: an agenda built from its slide's headings (user decision) and a card caption keeping its label. It is never counted as a source fact and never `populated`. Keyed template tables are matched to one source table and rated card sets to a rating sentence by one call each that only names ids, headers or verbatim phrases; code reads, converts and cites every value. Rejected: Postgres pgvector/tsvector retrieval (Qdrant hybrid dense + BM25 with RRF already runs, ADR-011, and guardrail 1 keeps vector access in `qdrant_store.py`); thinking on every first-pass records call (live: twice the time, no gain on the risk cards); one records call over a whole risk card set (live: worse). See system-design § 7.11.
 
+## ADR-020 — Accuracy loop measurement rules (Phase 39)
+
+**Status:** Accepted (Phase 39, iterations 4+). Keeps ADR-004's reranker optional and off; extends ADR-019's Phase 39 note.
+
+**Context.** The accuracy loop on three live documents (qwen3 14B only) needed retrieval and verification choices settled by measurement, not by one live run (finance variance is +-5 populated on identical inputs).
+
+**Decision.**
+- BGE reranker stays OFF. Offline recall bench over 209 gold-evidence slots: RRF MRR 0.513 vs RRF+BGE 0.473 (worse on 83 slots, better on 69), +0.42 s/query.
+- Per-slot `top_k` is NOT reduced: R@4 0.70 vs R@8 0.85.
+- An embedding topic verifier is rejected: no threshold separates wrong from correct chunks (T=0.1 rejects 13 correct to catch 2 wrong). Topic scope stays a prompt rule.
+- Slot queries drop template shape names (`engine._query_path`): R@4 0.703 -> 0.732, MRR 0.509 -> 0.530, noise floor 0.
+- One local model for every call: Qwen3-14B (served by `mlx_lm` as `mlx-community/Qwen3-14B-4bit`, the same model as Ollama `qwen3:14b`).
+- Gold files (`data/parser_eval/gold_*.json`, local) gain a `by_design` key for slots whose `partial` status is the guardrail-correct outcome; they are scored apart from avoidable slots.
+
+**Consequences.**
+- Recall figures come from the offline bench, so they do not move with live-run variance; a regression claim still needs a control run.
+- Re-measure when the embedding model, chunking or the gold set changes.

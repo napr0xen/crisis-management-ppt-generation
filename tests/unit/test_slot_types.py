@@ -174,6 +174,60 @@ def test_a_text_value_quoted_only_as_superseded_is_rejected(quote, stale):
     assert (got is not None and got[0] == "stale_marked") is stale
 
 
+FILLER = " ".join(f"word{i}" for i in range(20))
+
+
+@pytest.mark.parametrize(
+    "text, stale",
+    [
+        ("An earlier cover page circulated by the PMO described the review as “Q2 2026”.", True),
+        ("Un borrador anterior describió la revisión como “Q2 2026”.", False),  # ES: no marker
+        ("A draft cover was dropped. The review is described as “Q2 2026”.", False),
+        (f"An earlier cover said {FILLER} and then described the review as “Q2 2026”.", False),
+        ("Resumen\nThe review is “Q2 2026”. An earlier cover said the review is “Q1 2026”.", False),
+    ],
+)
+def test_a_stale_marker_before_the_quote_in_its_sentence_rejects_a_text_value(text, stale):
+    hit = HIT.model_copy(update={"text": text})
+    quote = "“Q2 2026”"
+    ev = Evidence(
+        document_id=hit.document_id,
+        chunk_id=hit.chunk_id,
+        filename=hit.filename,
+        page_number=hit.page_number,
+        section_heading=hit.section_heading,
+        quote=quote,
+    )
+    got = _rejection(_typed("text", "date_period"), [hit], "Q2 2026", [ev])
+    assert (got is not None and got[0] == "stale_marked") is stale
+
+
+@pytest.mark.parametrize(
+    "text, quote, stale",
+    [
+        ("An earlier cover described the review as Q2 2026 here.", "Q2 2026 here", True),
+        ("Earlier this year, the board named Acme Holdings as lead.", "Acme Holdings", False),
+        ("Draft view; the board named Acme Holdings as lead.", "Acme Holdings", False),
+        ("It is a draft. The board named Acme Holdings as lead.", "Acme Holdings", False),
+        ("Elsewhere the board named Acme Holdings as lead.", "Acme Holdings, a draft", True),
+        ("Elsewhere the board named Acme Holdings as lead.", "Acme Holdings", False),
+    ],
+)
+def test_the_stale_marker_must_sit_in_the_quotes_own_clause(text, quote, stale):
+    from doc_intel.mapping.engine import _stale_marked
+
+    hit = HIT.model_copy(update={"text": text})
+    ev = Evidence(
+        document_id=hit.document_id,
+        chunk_id=hit.chunk_id,
+        filename=hit.filename,
+        page_number=hit.page_number,
+        section_heading=hit.section_heading,
+        quote=quote,
+    )
+    assert _stale_marked([hit], ev) is stale  # a quote not in its chunk: quote-only rule
+
+
 def test_a_long_text_value_is_never_rejected_as_stale():
     ev = Evidence(
         document_id=HIT.document_id,
@@ -198,3 +252,42 @@ def test_a_typed_value_is_never_rejected_as_stale():
     )
     got = _rejection(_typed("currency", None), [HIT], "444,132.10", [ev])
     assert got is None or got[0] != "stale_marked"
+
+
+def _ev(quote):
+    return Evidence(
+        document_id=HIT.document_id,
+        chunk_id=HIT.chunk_id,
+        filename=HIT.filename,
+        page_number=HIT.page_number,
+        section_heading=HIT.section_heading,
+        quote=quote,
+    )
+
+
+@pytest.mark.parametrize("kind, value", [("entity_name", "Caja Norte"), ("date_period", "Q2 2026")])
+def test_a_name_or_period_must_be_copied_from_its_quote(kind, value):
+    other = "Highest outflow was in March 2024, when funds left the account."
+    got = _rejection(_typed("text", kind), [HIT], value, [_ev(other)])
+    assert got is not None and got[0] == "value_not_in_quote" and "exactly" in got[1]
+    quote = f"Statement issued by {value} for the account."
+    assert _rejection(_typed("text", kind), [HIT], value, [_ev(quote)]) is None
+
+
+@pytest.mark.parametrize(
+    "kind, value, bad",
+    [
+        ("date_period", " ".join(["weight"] * 15), True),
+        ("date_period", "first quarter of the 2026 reporting year", False),  # 7 words
+        (
+            "entity_name",
+            "The Regional Procurement and Supply Chain Operations Office of the North",
+            False,
+        ),
+        ("entity_name", " ".join(["alpha"] * 13), True),
+    ],
+)
+def test_a_sentence_is_not_a_period_or_a_name(kind, value, bad):
+    from doc_intel.mapping.engine import _slot_mismatch
+
+    assert (_slot_mismatch(_typed("text", kind), value) is not None) is bad

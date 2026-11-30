@@ -629,6 +629,18 @@ Causes: a baseline E2E of `133ca00` on the three test documents (HarbourLink `.d
 - **An agenda from the deck** (`engine.template_agenda`, user decision): a synthesis slot whose label or context names an agenda (`agenda`, `contents`, `outline`; EN/ES shortcut) that no source fills takes its slide's other headings, joined while they fit `fit_chars`, `partial`, `template` provenance.
 - **Record cell reason codes**: a dropped record cell logs `verification_rejected` with `cell_not_in_quote`, `cell_shifted`, `cell_repeated` or `caption_figure` (codes only).
 
+Iterations 4+ (qwen3 14B only; measurements in ADR-020):
+- **Derived peaks and top categories** (`ir_builder.is_period_peak`, `IR_BUILDER_VERSION` 15): an un-numbered "Period/Day with highest inflow/outflow" (period word in label or id, not context; month/week stay extractive) is `group_sum` by the table's first date column (`derived.first_dated`, `by_date`), rank 1; no date column fails closed `group_ambiguous`. `is_top_category` / `_top_category_op` (version 16): an un-numbered "Highest spending / Most frequent category" is rank-1 `group_sum` / `group_count`.
+- **Carried balance** (`engine._page_carry_note`, `page_carry_balance`): an opening slot rejects a carried/brought-forward page balance when the same document labels a different opening/previous balance by words.
+- **Sibling entities** (`engine._sibling_values`, `sibling_value`): two entity slots of one unit with the same value: the one whose label names an institution keeps it.
+- **Dropped `where`** (`engine._derived`): a dropped one-group `where` keeps the result `populated` when the names fix the op and the template does not name that group.
+- **Role check** (`engine._check_slot_roles`): grid rows sharing a value skip the check when the evidence states it once per row (`_stated_times`, now also dates); card figures are grouped by `_figure_key`; label phrases of 3-8 words are grouped per unit; a rejection logs `slot_role_rejected`. `_shared_figures`/`_figure` treat a date or month/quarter-year as no figure (`_period`).
+- **Stale marker** (`engine._stale_marked`): the marker must sit in the quote's own clause, within 12 words before it.
+- **Short text slots**: `_prose` is off for `date_period`/`entity_name`; `value_not_in_quote` rejects a value its quotes do not hold; a `date_period` over 8 words or `entity_name` over 12 is `slot_type_mismatch`.
+- **Quote-first output**: `LLMCandidate`/`LLMRow`/`LLMRecord` list `quotes` before `value`, so the model copies before it concludes; prompts carry topic-scope and current-period negative rules.
+- **Retrieval**: the opening unit pins the first 3 chunks (`Retriever.opening`, `n=3`); mapping prompts name chunks `c<index>` / `d<k>c<index>` (`chunk_refs`, `find_hit`; a UUID is still accepted); hits are sorted by (-score, document order, `chunk_index`) before truncation; `field_query` drops template shape names from `section_path` (`_query_path`). The reranker stays off (ADR-020).
+- **Caption figures**: a card caption holding a percent, decimal or currency amount is `caption_figure`.
+
 ## 8. Surgical writers (Stage 4)
 
 Common rules:
