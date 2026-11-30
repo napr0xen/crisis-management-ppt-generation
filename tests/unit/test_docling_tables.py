@@ -510,3 +510,19 @@ def test_joined_table_keeps_empty_cell_in_its_column(parse):
     second = _simple(["Item", "Note", "Qty"], [["b", "", "2"]], 2)
     (table,) = parse([first, second])
     assert table.rows[2] == ["b", "", "2"]
+
+
+def test_a_heading_with_a_soft_break_stays_one_line_as_text_and_section_heading(parse):
+    from docling_core.types.doc import SectionHeaderItem
+
+    head = SectionHeaderItem(
+        self_ref="#/texts/1",
+        label=DocItemLabel.SECTION_HEADER,
+        orig="Spend\nOverview",
+        text="Spend\nOverview",
+        level=1,
+        prov=[_prov(1, MID)],
+    )
+    elements = parse([head, _text("Spend rose by a tenth.", 1)])
+    assert [e.text for e in elements] == ["Spend Overview", "Spend rose by a tenth."]
+    assert {e.section_heading for e in elements} == {"Spend Overview"}

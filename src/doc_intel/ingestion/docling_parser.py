@@ -45,6 +45,11 @@ MAX_PAGES = 1000
 
 
 def _clean(text: str) -> str:
+    """Spaces collapsed per line, line breaks kept (a soft-break paragraph may hold a table)."""
+    return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+
+
+def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
@@ -74,7 +79,7 @@ def _table_rows(data: TableData) -> list[list[str]]:
     for cell in data.table_cells:
         r, c = cell.start_row_offset_idx, cell.start_col_offset_idx
         if r < data.num_rows and c < data.num_cols:
-            rows[r][c] = _clean(cell.text)
+            rows[r][c] = _one_line(cell.text)
     return rows
 
 
@@ -384,7 +389,7 @@ def _page_cells(result) -> dict[int, Cells]:
                 b = c.rect.to_bounding_box()
                 if b.coord_origin != CoordOrigin.TOPLEFT:
                     b = b.to_top_left_origin(pg.size.height)
-                out.setdefault(pg.page_no, []).append((_clean(c.text), (b.l, b.t, b.r, b.b)))
+                out.setdefault(pg.page_no, []).append((_one_line(c.text), (b.l, b.t, b.r, b.b)))
     return out
 
 
@@ -466,7 +471,7 @@ def _parse(data: bytes, ext: str) -> ParsedDocument:
         if isinstance(item, SectionHeaderItem | TitleItem):
             # Also emitted as text: the layout model sometimes labels body text as a header,
             # which would otherwise vanish from retrieval.
-            if text := _clean(item.text):
+            if text := _one_line(item.text):
                 heading = text
                 elements.append(
                     ParsedElement(

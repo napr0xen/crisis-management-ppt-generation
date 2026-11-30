@@ -16,6 +16,7 @@ from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.retriever import format_hits
 from doc_intel.mapping.schemas import (
     Evidence,
+    LLMAssignments,
     LLMCandidateCheck,
     LLMCell,
     LLMExtraction,
@@ -351,6 +352,19 @@ async def rate_cards(
     )
 
 
+async def assign_passages(
+    llm: LLMClient, spec: dict[str, Any], think_budget: int | None = None
+) -> LLMAssignments:
+    """One call giving each repeated template row the source passages that state its values."""
+    messages = [
+        {"role": "system", "content": load_prompt("passage_assign")},
+        {"role": "user", "content": json.dumps(spec, ensure_ascii=False)},
+    ]
+    return await complete_json(
+        llm, messages, LLMAssignments, think=think_budget is not None, think_budget=think_budget
+    )
+
+
 async def extract_records(
     llm: LLMClient,
     group: list[list[IRField]],
@@ -380,6 +394,8 @@ async def extract_records(
     # several rows are several entities to tell apart: that is where reasoning pays
     think = (len(group) >= 2 if think is None else think) or think_budget is not None
     records = await complete_json(llm, messages, LLMRecords, think=think, think_budget=think_budget)
+    if len(group) == 1 and len(records.records) == 1:  # a lone row's record is that row's
+        records.records[0].n = start  # (its slot labels' numbers may have been read as `n`)
     for record in records.records:
         if start <= record.n < start + len(group):
             labels = [bounded_field(f).label for f in group[record.n - start]]

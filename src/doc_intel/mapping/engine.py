@@ -1,6 +1,7 @@
 """Per-field mapping: retrieve -> extract -> verify -> resolve (docs/system-design.md § 7)."""
 
 import asyncio
+import itertools
 import json
 import math
 import re
@@ -50,6 +51,7 @@ from doc_intel.mapping.extractor import (
     MAX_PRIMARY_HITS,
     PROMPT_OVERHEAD_TOKENS,
     align_table,
+    assign_passages,
     bounded_field,
     check_candidates,
     check_roles,
@@ -70,6 +72,7 @@ from doc_intel.mapping.schemas import (
     ConflictDetails,
     Evidence,
     FieldMappingResult,
+    LLMAssignments,
     LLMCandidate,
     LLMDerivation,
     LLMExtraction,
@@ -1661,6 +1664,39 @@ _BARE_NUMBER = re.compile(r"[\d\s.,]*\d[\d\s.,]*")
 _YEAR = re.compile(r"\d{4}")
 
 
+# shortcut: English month names only, add a language's months when its sources need them.
+_MONTH = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
+    r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_POINT = rf"(?:\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH}|{_MONTH}\s+\d{{4}})(?:\s+\d{{4}})?"
+_PERIOD = re.compile(
+    rf"\b{_POINT}\s*(?:[-\u2013]|to|through)\s*{_POINT}\b|\b{_MONTH}\s+\d{{4}}\b"
+    r"|\b[QH][1-4]\s*\d{4}\b|\bFY\s?\d{2,4}\b|\b(?:19|20)\d{2}\s*[-\u2013]\s*(?:19|20)\d{2}\b"
+)
+
+
+def _period_span(value: str) -> str | None:
+    """The one period expression a long value holds (a date range, quarter, half, fiscal year,
+    month and year, or year range), else None when it holds none or several."""
+    spans = {m[0].lower(): m[0] for m in _PERIOD.finditer(value)}
+    return next(iter(spans.values())) if len(spans) == 1 else None
+
+
+# shortcut: English cue words only, add a language's words when its sources need them.
+_PERIOD_CUE = re.compile(
+    r"(?i)\b(?:period|window|reporting|covering|covers|through|quarter|year to date|ytd|months)\b"
+)
+
+
+def _narrowed(field: IRField, value: Any) -> Any:
+    """A date_period value of over 8 words that names a period (a cue word) is its one period
+    expression, when it holds one: a long sentence with just a date stays rejected."""
+    if slot_type(field) == "date_period" and isinstance(value, str) and len(value.split()) > 8:
+        return (_period_span(value) if _PERIOD_CUE.search(value) else None) or value
+    return value
+
+
 def _slot_mismatch(field: IRField, value: Any) -> str | None:
     """The constraint line when a date_period slot got an amount or bare number (a valid date, or
     a bare year, is a period) or an entity_name slot an amount. Other slot types have no
@@ -1826,9 +1862,10 @@ def _candidates(
     merged: dict[Any, tuple[Value, list[Evidence]]] = {}
     strong: set[Any] = set()
     for cand in extraction.candidates:
-        evidence, anchored = _cited(field, hits, cand.value, cand.quotes)
-        converted = _convert(cand.value, field.expected_type)
-        if converted is None or _rejection(field, hits, cand.value, evidence):
+        given = _narrowed(field, cand.value)
+        evidence, anchored = _cited(field, hits, given, cand.quotes)
+        converted = _convert(given, field.expected_type)
+        if converted is None or _rejection(field, hits, given, evidence):
             continue
         value, key = converted
         if not anchored:
@@ -2138,6 +2175,290 @@ async def _aligned_table(
     return results
 
 
+# the chunks are already cut to the context budget (`select_context`); this only bounds a table
+_MAX_PASSAGES = 240  # shortcut: first 240 passages, upgrade when one budget holds more lines
+_SENTENCE = re.compile(r"(?<=[.!?])(?<!\b[A-Za-z]\.)\s+(?=[A-Z0-9\"\u201c(\[])")
+
+
+def _assignment_sets(plain: list[IRField]) -> list[list[list[IRField]]]:
+    """Repeated sets whose rows get one passage assignment: card sets (keyed or not) and numbered
+    slot grids or lists, every field extractive and no table or chart. Native cell grids and keyed
+    table rows are matched by `_aligned_table`."""
+    tiles = _tile_groups(plain)
+    taken = {f.field_id for g in tiles for row in g for f in row}
+    sets = [*tiles, *_slot_grids([f for f in plain if f.field_id not in taken])]
+    return [
+        g
+        for g in sets
+        if len(g) >= 2
+        and all(f.mode == "extractive" and f.expected_type not in _ROW_TYPES for r in g for f in r)
+    ]
+
+
+_PROSE_END = re.compile(r"[.!?][\"'\u201d\u2019)\]]*$")
+
+
+def _passages(hits: list[Hit]) -> list[Hit]:
+    """The hits split into passages (a table row line, or a sentence), each a copy of its hit
+    holding only the passage text: a quote of it still verifies against the real chunk."""
+    out: list[Hit] = []
+    seen: set[str] = set()
+    for h in hits:
+        for line in h.text.splitlines():
+            for text in [line] if "|" in line else _SENTENCE.split(line):
+                text = text.strip()
+                key = normalize(text)
+                if sum(c.isalnum() for c in text) >= 20 and key not in seen:
+                    seen.add(key)
+                    out.append(h.model_copy(update={"text": text}))
+    return out[:_MAX_PASSAGES]
+
+
+def _with_header(chunk: str, passage: str) -> str:
+    """A table row passage with its table's header line (the first line of its block of `|`
+    lines in the chunk, when a `| --- |` separator row follows it) on top, so its cells keep
+    their column names; any other passage, or a block with no header row, as is."""
+    lines = chunk.splitlines()
+    i = next((k for k, line in enumerate(lines) if line.strip() == passage), None)
+    if i is None or "|" not in passage:
+        return passage
+    top = i
+    while top > 0 and "|" in lines[top - 1]:
+        top -= 1
+    ruled = top + 1 < i and set(lines[top + 1].strip()) <= set("|-: ")
+    return f"{lines[top].strip()}\n{passage}" if ruled else passage
+
+
+def _valid_assignment(reply: LLMAssignments, rows: int, passages: int) -> dict[int, list[int]]:
+    """Row number -> up to 3 passage numbers; out-of-range numbers are dropped and a passage
+    claimed by two rows is removed from both."""
+    given = {
+        a.n: list(dict.fromkeys(p for p in a.p if 1 <= p <= passages))[:3]
+        for a in reply.assign
+        if 1 <= a.n <= rows
+    }
+    claims = Counter(p for ps in given.values() for p in ps)
+    kept = {n: [p for p in ps if claims[p] == 1] for n, ps in given.items()}
+    log.info(
+        "passages_assigned",
+        rows=rows,
+        assigned=sum(bool(ps) for ps in kept.values()),
+        passages=passages,
+        contested=sum(c > 1 for c in claims.values()),
+    )
+    return {n: ps for n, ps in kept.items() if ps}
+
+
+async def _assignment_hits(
+    ctx: TenantContext,
+    rows: list[list[IRField]],
+    docs: list[uuid.UUID],
+    retriever: Retriever,
+) -> list[Hit]:
+    """The set's candidate chunks: the group query's hits and each row's own, interleaved."""
+    lists = [await _retrieve(ctx, _group_query(rows), docs, retriever, _group_heading(rows))]
+    for row in rows:
+        first = next((f for f in row if has_letter(f.context)), row[0])
+        lists.append(await _retrieve(ctx, field_query(first), docs, retriever))
+    seen: set[uuid.UUID] = set()
+    hits = []
+    for rank in itertools.zip_longest(*lists):
+        for h in rank:
+            if h is not None and h.chunk_id not in seen:
+                seen.add(h.chunk_id)
+                hits.append(h)
+    return select_context(hits) if hits else hits
+
+
+async def _assigned_rows(
+    ctx: TenantContext,
+    rows: list[list[IRField]],
+    groups: dict[str, list[list[IRField]]],
+    results: dict[str, FieldMappingResult],
+    siblings: dict[str, list[str]],
+    docs: list[uuid.UUID],
+    retriever: Retriever,
+    llm: LLMClient,
+    titles: dict[object, str],
+) -> tuple[dict[str, FieldMappingResult], dict[str, list[str]]]:
+    """One call matching the set's rows to passages 1-to-1; each assigned row is mapped alone from
+    its passages only. Returns those results and, per row (by its first field id), its passage
+    texts. A list's unassigned rows stay one smaller group in `groups`; keyed cards are as is."""
+    live = []  # rows as `groups` holds them (a rated card is re-contexted) minus finished fields
+    for row in rows:
+        base = groups.get(row[0].field_id, [row])
+        cells = base[0] if len(base) == 1 else row
+        live.append([f for f in cells if f.field_id not in results])
+    todo = [(row, cells) for row, cells in zip(rows, live, strict=True) if cells]
+    if len(todo) < 2:
+        return {}, {}
+    cards = [cells for _, cells in todo]
+    names = {f.context for c in cards for f in c}
+    # the unit's first context (a slide's top text box) is the page's subject, not another item
+    title = t if (t := titles.get(_unit(rows[0][0]))) and t not in names else None
+    found = await _assignment_hits(ctx, cards, docs, retriever)
+    passages = _passages(found)
+    if all(len(c) == 1 and slot_type(c[0]) == "free_text" for c in cards):
+        passages = [p for p in passages if "|" not in p.text and _PROSE_END.search(p.text)]
+    if not passages:
+        return {}, {}
+    others = list(
+        dict.fromkeys(
+            h
+            for c in cards
+            for f in c
+            for h in siblings.get(f.field_id, ())
+            if h not in names and h != title
+        )
+    )
+    keyed = _keyed(cards)  # else numbered items in source order: a shared heading is no item name
+    spec: dict[str, Any] = {
+        "rows": [
+            {
+                "n": n,
+                **(
+                    {"context": c}
+                    if keyed and has_letter(c := bounded_field(cells[0]).context)
+                    else {}
+                ),
+                "slots": [
+                    {"label": bounded_field(f).label, "description": bounded_field(f).description}
+                    for f in cells
+                ],
+            }
+            for n, cells in enumerate(cards, 1)
+        ],
+        "passages": [
+            {
+                "p": p,
+                **({"section": h.section_heading} if h.section_heading else {}),
+                "text": h.text,
+            }
+            for p, h in enumerate(passages, 1)
+        ],
+    }
+    if title:
+        spec["title"] = title
+    if heading := _group_heading(cards):
+        spec["heading"] = heading
+    if others:
+        spec["other_headings"] = others
+    try:
+        reply = await assign_passages(llm, spec, STRUCTURED_THINK_TOKENS)
+    except LLMInvalidOutput:  # a transport LLMError propagates: the worker retries
+        return {}, {}
+    out: dict[str, FieldMappingResult] = {}
+    texts: dict[str, list[str]] = {}
+    source = {h.chunk_id: h for h in found}
+    chosen = _valid_assignment(reply, len(cards), len(passages))
+    if (
+        not keyed
+    ):  # numbered items: the n-th assigned row takes the n-th passage group in the source
+
+        def at(p: int) -> tuple[int, int]:
+            h = passages[p - 1]
+            return (h.chunk_index or 0, source[h.chunk_id].text.find(h.text))
+
+        chosen = dict(
+            zip(
+                sorted(chosen),
+                sorted(chosen.values(), key=lambda ps: min(map(at, ps))),
+                strict=True,
+            )
+        )
+    for n, ps in chosen.items():
+        row, cells = todo[n - 1]
+        by_chunk: dict[uuid.UUID, Hit] = {}
+        # a bare row loses its column names, which pick one number among several; a text row
+        # keeps its whole line (with a header, an action slot took the owner and due-date cells)
+        numeric = any(f.expected_type in _NUMERIC for f in cells)
+        for p in ps:  # one hit per chunk: a quote is cited by chunk id
+            h = passages[p - 1]
+            text = _with_header(source[h.chunk_id].text, h.text) if numeric else h.text
+            seen = by_chunk.get(h.chunk_id)
+            if seen is not None:
+                head = text.split("\n")[0]
+                text = h.text if head in seen.text.split("\n") else text  # one header per table
+            by_chunk[h.chunk_id] = h.model_copy(
+                update={"text": text if seen is None else f"{seen.text}\n{text}"}
+            )
+        texts[row[0].field_id] = [passages[p - 1].text for p in ps]
+        heads = [h for h in siblings.get(cells[0].field_id, ()) if h != title]
+        got = await map_group(
+            ctx, [cells], docs, retriever, llm, heads, hits=list(by_chunk.values())
+        )
+        for f in cells:  # a stored quote is the real chunk's own text: never one across two
+            # merged passages; a quote over an injected header line keeps the chunk's own lines
+            r = got[f.field_id]
+            spans = [_located([source[e.chunk_id]], str(e.chunk_id), e.quote) for e in r.evidence]
+            if not all(spans):
+                got[f.field_id] = _missing(f, "evidence_failed_verification", docs)
+                _log_rejected(f.field_id, ["quote_not_in_chunk"])
+            elif r.evidence:
+                real = list(
+                    {(h.chunk_id, q): _evidence_at(h, q) for s in spans for h, q in s}.values()
+                )
+                got[f.field_id] = r.model_copy(update={"evidence": real})
+        own = [normalize(passages[p - 1].text) for p in ps]
+        for f in cells:  # its passages are exclusive to it: a verbatim sentence of them is whole
+            r = got[f.field_id]
+            if (
+                r.status == "partial"
+                and r.missing_reason == "insufficient_evidence"
+                and slot_type(f) == "free_text"
+                and isinstance(r.value, str)
+                and any(
+                    normalize(r.value) == normalize(e.quote)
+                    and any(normalize(e.quote) in t for t in own)
+                    for e in r.evidence
+                )
+            ):
+                got[f.field_id] = r.model_copy(
+                    update={"status": "populated", "missing_reason": None, "confidence": CONF_TEXT}
+                )
+        gaps = [f for f in cells if got[f.field_id].status == "missing"]
+        if gaps:  # its passages leave cells missing: those cells take the old path, never worse
+            more = await map_group(ctx, [cells], docs, retriever, llm, heads)  # the whole row
+            got |= {f.field_id: more[f.field_id] for f in gaps}
+        out |= got
+    left = [cells for n, (_, cells) in enumerate(todo, 1) if n not in chosen]
+    if (
+        left and len(groups.get(rows[0][0].field_id, [[]])) > 1
+    ):  # a list or plain grid: the rest, one group
+        groups |= {f.field_id: left for cells in left for f in cells}
+    return out, texts
+
+
+def _passage_taken(
+    sets: list[list[list[IRField]]],
+    assigned: dict[str, list[str]],
+    results: dict[str, FieldMappingResult],
+) -> None:
+    """A value quoted from a passage given to another row of its set, and from none of its own
+    row's, is demoted to missing."""
+    for rows in sets:
+        key = [row[0].field_id for row in rows]
+        for i, row in enumerate(rows):
+            mine = [normalize(t) for t in assigned.get(key[i], ())]
+            theirs = [
+                normalize(t) for j, k in enumerate(key) if j != i for t in assigned.get(k, ())
+            ]
+            for f in row:
+                r = results.get(f.field_id)
+                if r is None or r.provenance != "rag":
+                    continue
+                for e in r.evidence:
+                    q = normalize(e.quote)
+                    if sum(c.isalnum() for c in q) < 20:
+                        continue  # a short quote ("On track", "High") coincides, it is no bleed
+                    if any(q in t for t in theirs) and not any(q in t for t in mine):
+                        results[f.field_id] = _missing(
+                            f, "evidence_failed_verification", r.checked_documents
+                        )
+                        _log_rejected(f.field_id, ["passage_taken"])
+                        break
+
+
 async def map_group(
     ctx: TenantContext,
     group: list[list[IRField]],
@@ -2145,9 +2466,14 @@ async def map_group(
     retriever: Retriever,
     llm: LLMClient,
     other_headings: Sequence[str] = (),
+    hits: list[Hit] | None = None,
 ) -> dict[str, FieldMappingResult]:
-    """One retrieval and one structured call for all rows of a group, verified row by row."""
-    hits = await _retrieve(ctx, _group_query(group), document_ids, retriever, _group_heading(group))
+    """One retrieval (or the given `hits`) and one structured call for all rows of a group,
+    verified row by row."""
+    if hits is None:
+        hits = await _retrieve(
+            ctx, _group_query(group), document_ids, retriever, _group_heading(group)
+        )
     if not hits:
         return {f.field_id: _missing(f, "no_relevant_chunks", document_ids) for f in _flat(group)}
     notes: list[str] = []
@@ -3221,8 +3547,16 @@ async def _map_fields(
     ]
     rating_set = {f.field_id: k for k, rows in enumerate(rating_sets) for row in rows for f in row}
     rated: set[int] = set()
+    sets = _assignment_sets(plain)
+    set_of = {f.field_id: k for k, rows in enumerate(sets) for row in rows for f in row}
+    assigned_sets: set[int] = set()
+    titles: dict[object, str] = {}
+    for f in fields:
+        titles.setdefault(_unit(f), f.context if has_letter(f.context) else "")
+    passages_of: dict[str, list[str]] = {}
     shared = shared_facts(fields)
     siblings = sibling_headings(fields)
+
     loose: dict[object, list[IRField]] = {}
     for f in fields:  # a native table's cells are their own batch, apart from the text slots
         # a synthesis slot is mapped alone: its own retrieval and a synthesis call
@@ -3261,6 +3595,13 @@ async def _map_fields(
                     groups |= {
                         f.field_id: [[f for f in row if f.field_id not in levels]] for f in row
                     }
+        if (k := set_of.get(field.field_id)) is not None and k not in assigned_sets:
+            assigned_sets.add(k)
+            got, texts = await _assigned_rows(
+                ctx, sets[k], groups, results, siblings, document_ids, retriever, llm, titles
+            )
+            results |= got
+            passages_of |= texts
         if field.field_id in results:
             continue
         if on_field:
@@ -3335,6 +3676,7 @@ async def _map_fields(
     ungrouped = [f for f in fields if f.field_id in rejected and f.field_id not in groups]
     await _retry_roles(ctx, ungrouped, fields, rejected, document_ids, retriever, llm, results)
     _sibling_values(fields, results)  # a recovery pass may have refilled the loser
+    _passage_taken(sets, passages_of, results)
     _keyed_rows(fields, results)
     computed_statuses(fields, results)
     template_agenda(fields, results)

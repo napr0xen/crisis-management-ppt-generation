@@ -21,6 +21,8 @@ Rules:
 - A table row may start with an id like `[P1-T2-R04]`: it is not part of the quote, never copy it. All cells of one output row come from one source row; a value belongs to the row and column label the slot names.
 - `fit_chars`, when given, is about how many characters fit the slot's box: prefer the shortest verbatim sentence or phrase that states the value within it; never cut, join or paraphrase a quote to fit.
 - If the chunks state none of the records, set `not_found` to true and return an empty `records` list.
+- A slot whose label names several parts (such as scope, value and term) takes the sentence stating those details, with its figure when the source gives one, never a sentence that only introduces or names the item (such as "First, the X.").
+- In a record with a description slot (a risk, issue or finding) and an action slot (a mitigation, next step or follow-up), the description takes the passage stating the problem and its size, the action the passage saying what will be done (often a table row with an owner or a due date); never swap them.
 - Write values in the language of the chunks.
 
 Example: for records n=1 and n=2 whose slots are a name and a count, and chunks stating both, reply

@@ -133,6 +133,17 @@ class LLMRatings(_Strict):
     ratings: list[LLMRating]
 
 
+class LLMAssignment(_Strict):
+    n: int
+    p: list[int]
+
+
+class LLMAssignments(_Strict):
+    """Template rows matched to the source passages that state them (extractor.assign_passages)."""
+
+    assign: list[LLMAssignment]
+
+
 class LLMSlotValue(_Strict):
     """The candidates for slot `n` of a batch call (extractor.extract_batch); like LLMExtraction."""
 

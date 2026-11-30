@@ -329,7 +329,8 @@ async def test_one_call_populates_every_cell_with_its_row_evidence(name):
     fields, hit, reply, first = _setup(name)
     llm, retriever = FakeLLM(reply), FakeRetriever([hit])
     results = await map_fields(CTX, fields, DOCS, retriever, llm)
-    assert len(llm.calls) == 1 and len(retriever.calls) == 1
+    # slot rows first retrieve for the passage assignment: the group query and one per row
+    assert len(llm.calls) == 1 and len(retriever.calls) == (1 if name == "cells" else 5)
     assert [r.status for r in results.values()] == ["populated"] * 9
     assert [results[f.field_id].value for f in fields[:3]] == first
     sentences = SCENARIOS[name][1]

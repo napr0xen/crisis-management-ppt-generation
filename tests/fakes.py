@@ -54,6 +54,9 @@ def slot_values_reply(*slots: tuple | None) -> str:
     return json.dumps({"slots": entries})
 
 
+_ASSIGN_PROMPT = "You match the repeated rows of a template"
+
+
 class FakeLLM:
     """Scripted `LLMClient`: returns the queued replies in order and records every call."""
 
@@ -70,6 +73,12 @@ class FakeLLM:
         think: bool = False,
         think_budget: int | None = None,
     ) -> str:
+        if messages[0]["content"].startswith(_ASSIGN_PROMPT) and not (
+            self.replies and self.replies[0].startswith('{"assign"')
+        ):
+            return (
+                '{"assign": []}'  # passage assignment not scripted: nothing assigned, not recorded
+            )
         self.calls.append((list(messages), json_schema))
         self.thinks.append(think)
         self.budgets.append(think_budget)

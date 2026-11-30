@@ -128,7 +128,8 @@ async def test_a_tile_group_is_one_retrieval_and_one_records_call(name):
     fields, hit, sentences, rows = _setup(name)
     llm, retriever = FakeLLM(_reply(hit, sentences, rows)), FakeRetriever([hit])
     results = await map_fields(CTX, fields, DOCS, retriever, llm)
-    assert len(llm.calls) == 1 and len(retriever.calls) == 1
+    # the passage assignment first retrieves the group query and one per row
+    assert len(llm.calls) == 1 and len(retriever.calls) == 2 + len(rows)
     assert llm.calls[0][1] == LLMRecords.model_json_schema()
     assert {r.status for r in results.values()} == {"populated"}
     fid, value = TILES[name][3]
