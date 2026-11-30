@@ -179,6 +179,41 @@ def test_cell_tables_that_are_not_a_grid_stay_loose(fields):
     assert row_groups(fields) == []
 
 
+def _kpi_rows(labels, table="pptx:s5:sp2"):
+    return [
+        _cell(f"{k}{r}", table, r, c, etype, context=f"KPIs / {label} / {col}")
+        for r, label in enumerate(labels, start=1)
+        for c, (k, col, etype) in enumerate(
+            [("t", "Target", "number"), ("a", "Actual", "number"), ("s", "Status", "text")],
+            start=1,
+        )
+    ]
+
+
+def test_each_row_of_a_keyed_table_is_its_own_records_group():
+    fields = _kpi_rows(["Cost savings", "Off-PO spend"])
+    assert _ids(row_groups(fields)) == [[["t1", "a1", "s1"]], [["t2", "a2", "s2"]]]
+
+
+def test_a_keyed_row_record_names_its_row_and_its_siblings_name_the_other_rows():
+    from doc_intel.mapping.engine import table_row_headings
+    from doc_intel.mapping.extractor import _records_spec, row_label
+
+    fields = _kpi_rows(["Cost savings", "Off-PO spend", "Cycle time"])
+    groups = row_groups(fields)
+    spec = _records_spec(groups[1], table_row_headings(fields)["t2"])
+    assert spec["context"] == "KPIs / Off-PO spend" == row_label(groups[1][0])
+    assert spec["other_headings"] == ["KPIs / Cost savings", "KPIs / Cycle time"]
+
+
+def test_rows_of_one_label_or_cells_without_a_shared_row_label_stay_loose():
+    one = _kpi_rows(["Cost savings", "Cost savings"])
+    unlabelled = [
+        _cell(f"x{r}{c}", "t", r, c, context=h) for r in (1, 2) for c, h in [(1, "A"), (2, "B")]
+    ]
+    assert row_groups(one) == [] and row_groups(unlabelled) == []
+
+
 def test_two_tables_are_two_groups_and_other_fields_stay_out():
     loose = _slot("x", "[Title]")
     a = _cell_grid(["text", "text"], 2, table="pptx:s2:sp4")
@@ -626,3 +661,27 @@ async def test_two_records_with_the_same_values_from_two_lines_are_both_partial(
         for r in (1, 2, 3)
     }
     assert by_row == {1: {"partial"}, 2: {"partial"}, 3: {"populated"}}
+
+
+async def test_an_invented_status_never_makes_a_keyed_rows_figures_partial():
+    from doc_intel.templates.schemas import StatusRule
+
+    line = "| Benefits accepted | AED 3.50m minimum | AED 3.84m |"
+    hit = _hit(f"{line}\n| Off-PO invoices | 5.0% maximum | 6.8% |")
+    bands = [("On track", "meets", None), ("At risk", "within", 5.0), ("Off track", "beyond", 5.0)]
+    rule = StatusRule.model_validate(
+        {
+            "target": "t1",
+            "actual": "a1",
+            "bands": [dict(zip(("label", "test", "pct"), b, strict=True)) for b in bands],
+        }
+    )
+    fields = [
+        f.model_copy(update={"status_rule": rule}) if f.field_id == "s1" else f
+        for f in _kpi_rows(["Cost savings", "Off-PO spend"])
+    ]
+    reply = _records_reply([(1, ["3.50", "3.84", "Running late"], [(hit, line)])])
+    llm = FakeLLM(reply, *[_records_reply([], not_found=True)] * 6)
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), llm)
+    assert (results["t1"].status, results["a1"].status) == ("populated", "populated")
+    assert results["s1"].value != "Running late"

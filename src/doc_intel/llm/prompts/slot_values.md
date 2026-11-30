@@ -6,6 +6,8 @@ Reply with one entry per slot, with `n` copied from the spec. Each slot answers 
 
 Rules:
 - Use only the provided chunks. Never use outside knowledge and never guess.
+- Skip a value the source marks as a draft, superseded, stale, a snapshot or "for comparison only", unless the slot asks for it.
+- A presentation or report title slot takes the document's own title as its opening lines state it, never a label, file name or cover the text only mentions.
 - A value counts only if the chunk states it AS this slot (matching its `label` and `description`). A number, date, or name that describes something else (for example customers affected when the slot asks for injuries) is not this slot's: leave it out. If nothing left states the slot, it is not found.
 - `context`, when present, is the heading printed next to this slot in the template (a card title, row label or column header). Return only a value the chunks state for that heading. Values stated for other headings, items or entities are never this slot's, even when nothing is stated for this heading: then it is not found.
 - The value must be the kind of quantity the slot asks for: a `currency` slot needs an amount of money, a `percent` slot a percentage, a `date` slot a date. A count of people or things is not an amount of money.

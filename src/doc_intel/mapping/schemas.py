@@ -21,7 +21,7 @@ MissingReason = Literal[
     "llm_error",
     "cleared_by_user",
 ]
-Provenance = Literal["rag", "user"]
+Provenance = Literal["rag", "user", "template"]  # template: built from the deck itself
 # max_chars_exceeded: mapping; formula_cell, table_overflow: Phase 7 writers (system-design § 8).
 WarningCode = Literal["max_chars_exceeded", "formula_cell", "table_overflow"]
 # JSON string | number | array (system-design § 6 `Value`). By expected_type: text -> str,
@@ -102,6 +102,35 @@ class LLMRecord(_Strict):
 class LLMRecords(_Strict):
     records: list[LLMRecord]
     not_found: bool
+
+
+class LLMAlignRow(_Strict):
+    n: int
+    row_id: str | None
+
+
+class LLMAlignColumn(_Strict):
+    n: int
+    header: str | None
+
+
+class LLMTableAlign(_Strict):
+    """A keyed template table matched to one source table (extractor.align_table)."""
+
+    rows: list[LLMAlignRow]
+    columns: list[LLMAlignColumn]
+
+
+class LLMRating(_Strict):
+    n: int
+    s: int
+    phrase: str
+
+
+class LLMRatings(_Strict):
+    """Cards matched to the phrases a rating sentence rates (extractor.rate_cards)."""
+
+    ratings: list[LLMRating]
 
 
 class LLMSlotValue(_Strict):
@@ -194,7 +223,7 @@ class FieldMappingResult(_Strict):
             raise ValueError("populated (rag) needs evidence")
         if status in ("populated", "partial") and self.value is None:
             raise ValueError(f"{status} needs a value")
-        if status == "partial" and not self.evidence:
+        if status == "partial" and not self.evidence and self.provenance != "template":
             raise ValueError("partial needs evidence")
         if status == "missing" and (
             self.value is not None or self.evidence or self.missing_reason is None

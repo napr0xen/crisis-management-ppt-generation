@@ -975,6 +975,49 @@ async def test_a_numbered_token_in_another_card_or_slide_does_not_retype():
     assert types["rev"] == "currency"
 
 
+async def _contexts(anchors, *fields):
+    amap = AnchorMap(format="pptx", anchors=anchors)
+    ir = await build_ir(FakeLLM(_reply(*fields)), amap, TID)
+    return {f.field_id: f.context for f in ir.fields}
+
+
+async def test_a_numbered_value_takes_its_card_caption_as_context():
+    anchors = [
+        _card("pptx:s2:sp1", "[Value 1]"),
+        _card("pptx:s2:sp2", "[Total spend]"),
+        _card("pptx:s2:sp3", "[Value 2]", "1.2"),
+        _card("pptx:s2:sp4", "[Savings delivered]", "1.2"),
+    ]
+    ctx = await _contexts(
+        anchors,
+        _typed("pptx:s2:sp1", "[Value 1]", "text", "v1"),
+        _typed("pptx:s2:sp2", "[Total spend]", "text", "cap1"),
+        _typed("pptx:s2:sp3", "[Value 2]", "text", "v2"),
+        _typed("pptx:s2:sp4", "[Savings delivered]", "text", "cap2"),
+    )
+    assert ctx == {"v1": "Total spend", "cap1": None, "v2": "Savings delivered", "cap2": None}
+
+
+async def test_a_card_caption_context_needs_exactly_one_caption_and_no_anchor_context():
+    labelled = _card("pptx:s2:sp1", "[Value 1]").model_copy(update={"context": "Revenue"})
+    anchors = [
+        labelled,
+        _card("pptx:s2:sp2", "[Total spend]"),
+        _card("pptx:s2:sp3", "[Value 2]", "1.2"),
+        _card("pptx:s2:sp4", "[Spend]", "1.2"),
+        _card("pptx:s2:sp5", "[Growth]", "1.2"),
+    ]
+    ctx = await _contexts(
+        anchors,
+        _typed("pptx:s2:sp1", "[Value 1]", "text", "v1"),
+        _typed("pptx:s2:sp2", "[Total spend]", "text", "cap1"),
+        _typed("pptx:s2:sp3", "[Value 2]", "text", "v2"),
+        _typed("pptx:s2:sp4", "[Spend]", "text", "a"),
+        _typed("pptx:s2:sp5", "[Growth]", "text", "b"),
+    )
+    assert ctx["v1"] == "Revenue" and ctx["v2"] is None
+
+
 def test_repair_drops_a_tokenless_header_cell_but_keeps_a_token_header():
     plain = _anchor("t:r0c0", "table_cell", table=TableRef(row=0, col=0, header="H"))
     token = _anchor(
@@ -1143,7 +1186,7 @@ def test_derived_mode_and_hidden_derivation():
     from doc_intel.templates.ir_builder import LLMIRField
     from doc_intel.templates.schemas import IRField
 
-    assert _version() == 13
+    assert _version() == 14
     assert "derived" in LLMIRField.model_json_schema()["properties"]["mode"]["enum"]
     assert "derivation" not in IRField.model_json_schema()["properties"]
     assert "derivation" not in LLMIRField.model_json_schema()["properties"]
@@ -1203,6 +1246,22 @@ async def test_numbered_ranking_and_breakdown_slots_are_forced_to_derived():
         "highest_spending_category": "extractive",
         "note_1": "extractive",
     }
+
+
+async def test_a_category_column_of_a_plain_grid_names_no_breakdown():
+    spec = [  # a column named "Contract / category" is a stated value, not a computed breakdown
+        ("upcoming_awards_contract_category_1", "Upcoming awards / Contract / category name 1"),
+        ("upcoming_awards_value_1", "Upcoming awards / Value 1"),
+    ]
+    amap = AnchorMap(format="pptx", anchors=[_anchor(i, tokens=["{{t}}"]) for i, _ in spec])
+    fields = [
+        _typed_field(i, label, "text" if "category" in i else "currency").model_copy(
+            update={"anchor_id": i, "section_path": ["Slide 7", "Upcoming awards"]}
+        )
+        for i, label in spec
+    ]
+    ir = await build_ir(FakeLLM(_reply(*fields)), amap, TID)
+    assert {f.mode for f in ir.fields} == {"extractive"}
 
 
 async def test_ranking_rule_needs_a_numeric_slot_in_the_numbered_grid():

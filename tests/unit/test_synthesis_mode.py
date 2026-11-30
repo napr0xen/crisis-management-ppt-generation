@@ -157,3 +157,18 @@ async def test_a_figure_the_rows_never_print_is_still_rejected():
     llm = FakeLLM(_synth((note, ROWS, R1), (note, ROWS, R2)))
     r = await map_field(CTX, _synthesis(), DOCS, FakeRetriever([ROWS]), llm)
     assert (r.status, r.missing_reason) == ("missing", "not_found_by_llm")
+
+
+async def test_a_summary_that_reverses_the_quoted_direction_is_dropped():
+    hit = _hit("Opening balance 444,132.10. Closing balance 402,031.45 at 30 June.")
+    quote = "Opening balance 444,132.10. Closing balance 402,031.45 at 30 June."
+    wrong = "The balance increased from 444,132.10 to 402,031.45 over the month."
+    right = "The balance fell from 444,132.10 to 402,031.45 over the month."
+    r = await map_field(
+        CTX, _synthesis(), DOCS, FakeRetriever([hit]), FakeLLM(_synth((wrong, hit, quote)))
+    )
+    assert r.status == "missing"
+    r = await map_field(
+        CTX, _synthesis(), DOCS, FakeRetriever([hit]), FakeLLM(_synth((right, hit, quote)))
+    )
+    assert r.status in ("populated", "partial") and r.value == right

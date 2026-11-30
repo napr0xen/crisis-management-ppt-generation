@@ -908,3 +908,16 @@ async def test_the_prose_fallback_takes_a_cards_other_slots_from_the_same_line()
     out = await map_fields(CTX, fields, DOCS, _Tables([hit], []), _ByPrompt(full, swapped))
     assert (out["c1_0"].value, out["c1_2"].value) == ("Telematics", "18 Nov")
     assert (out["c2_0"].value, out["c2_2"].value) == ("HVAC refresh", "8 Dec")
+
+
+async def test_a_dropped_record_cell_logs_its_reason_code_without_text():
+    fields, hit, sentences, rows = _setup("museum")
+    bad = [["Dinosaur Hall", "9,999"], ["3,150", "3,150"], rows[2]]
+    pairs = enumerate(zip(bad, sentences, strict=True), 1)
+    reply = _records_reply([(n, c, [(hit, s)]) for n, (c, s) in pairs])
+    with capture_logs() as logs:
+        await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply, *[reply] * 4))
+    codes = {e["slot_id"]: e["codes"] for e in logs if e["event"] == "verification_rejected"}
+    assert codes["c1_1"] == ["cell_not_in_quote"]
+    assert codes["c2_1"] == ["cell_repeated"]
+    assert all("9,999" not in str(e) for e in logs)

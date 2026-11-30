@@ -378,7 +378,8 @@ async def test_non_keyed_records_drop_a_record_judged_other(name):
         [_slot(f"r{i}_{k}", f"[{j} {i}]", context=ctx) for k, j in enumerate(("Who", "Note"))]
         for i in (1, 2)
     ]
-    reply = _records_reply([(i, [q[:5], q[6:]], [(hit, q)]) for i, q in enumerate(quotes, start=1)])
+    # whole words: a short cell is never part of a word (Phase 39)
+    reply = _records_reply([(i, q.split(" ", 1), [(hit, q)]) for i, q in enumerate(quotes, 1)])
     llm = FakeLLM(reply, _check("this", "other"))
     out = await map_group(CTX, group, DOCS, FakeRetriever([hit]), llm, [other])
     assert out["r1_0"].status == "populated" and out["r2_0"].status == "missing"

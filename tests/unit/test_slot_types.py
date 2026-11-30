@@ -150,3 +150,51 @@ async def test_amount_for_a_date_period_slot_is_corrected_then_populated(escalat
     result = await map_field(CTX, field, DOCS, FakeRetriever([HIT]), llm)
     assert result.status == "populated" and result.value == "March 2024"
     assert SLOT_FORMAT["date_period"] in llm.calls[1][0][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "quote, stale",
+    [
+        ("An earlier cover page described the review as Q2 2026 - procurement dashboard.", True),
+        ("August snapshot for comparison only: coverage 84.7% in Q2 2026.", True),
+        ("The draft label Q2 2026 was superseded when the window moved.", True),
+        ("This bundle covers Q2 2026 for the procurement dashboard.", False),
+    ],
+)
+def test_a_text_value_quoted_only_as_superseded_is_rejected(quote, stale):
+    ev = Evidence(
+        document_id=HIT.document_id,
+        chunk_id=HIT.chunk_id,
+        filename=HIT.filename,
+        page_number=HIT.page_number,
+        section_heading=HIT.section_heading,
+        quote=quote,
+    )
+    got = _rejection(_typed("text", "date_period"), [HIT], "Q2 2026", [ev])
+    assert (got is not None and got[0] == "stale_marked") is stale
+
+
+def test_a_long_text_value_is_never_rejected_as_stale():
+    ev = Evidence(
+        document_id=HIT.document_id,
+        chunk_id=HIT.chunk_id,
+        filename=HIT.filename,
+        page_number=HIT.page_number,
+        section_heading=HIT.section_heading,
+        quote="As noted earlier, the team renegotiated the freight lanes with two carriers.",
+    )
+    value = "As noted earlier, the team renegotiated the freight lanes with two carriers."
+    assert _rejection(_typed("text", "free_text"), [HIT], value, [ev]) is None
+
+
+def test_a_typed_value_is_never_rejected_as_stale():
+    ev = Evidence(
+        document_id=HIT.document_id,
+        chunk_id=HIT.chunk_id,
+        filename=HIT.filename,
+        page_number=HIT.page_number,
+        section_heading=HIT.section_heading,
+        quote="Previous balance: 444,132.10 (earlier statement)",
+    )
+    got = _rejection(_typed("currency", None), [HIT], "444,132.10", [ev])
+    assert got is None or got[0] != "stale_marked"

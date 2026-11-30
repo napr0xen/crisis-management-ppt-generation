@@ -4,6 +4,7 @@ The user message holds the field spec as JSON (`label`, `description`, `section_
 
 Rules:
 - Use only the provided chunks. Never use outside knowledge and never guess.
+- Skip a value the source marks as a draft, superseded, stale, a snapshot or "for comparison only", unless the slot asks for it.
 - A value counts only if the chunk states it AS this field (matching its `label` and `description`). A number, date, or name that describes something else (for example customers affected when the field asks for injuries) is not this field: leave it out. If nothing left states the field, it is not found.
 - `context`, when present, is the heading printed next to this slot in the template (a card title, row label or column header). Return only a value the chunks state for that heading. Values stated for other headings, items or entities are never this field, even when nothing is stated for this heading: then it is not found.
 - The value must be the kind of quantity the field asks for: a `currency` field needs an amount of money, a `percent` field a percentage, a `date` field a date. A count of people or things is not an amount of money.

@@ -19,12 +19,14 @@ from doc_intel.mapping.schemas import (
     LLMCandidateCheck,
     LLMCell,
     LLMExtraction,
+    LLMRatings,
     LLMRecords,
     LLMRowChecks,
     LLMRows,
     LLMSlotRoles,
     LLMSlotValues,
     LLMSynthesis,
+    LLMTableAlign,
 )
 from doc_intel.mapping.verifier import normalize
 from doc_intel.templates.anchors import has_letter
@@ -258,13 +260,32 @@ def _slot_spec(field: IRField) -> dict[str, Any]:
     return spec
 
 
+def row_label(row: list[IRField]) -> str | None:
+    """The row label of a native-table row whose cells' contexts read `row label / column
+    header`: their shared leading ` / ` segments, when every cell has a context and they differ."""
+    contexts = [f.context for f in row]
+    if len(row) < 2 or not all(contexts) or len(set(contexts)) == 1:
+        return None
+    shared = []
+    for segments in zip(*(str(c).split(" / ") for c in contexts), strict=False):
+        if len(set(segments)) > 1:
+            break
+        shared.append(segments[0])
+    label = " / ".join(shared)
+    return label if has_letter(label) else None
+
+
 def _records_spec(
     group: list[list[IRField]], other_headings: Sequence[str] = (), start: int = 1
 ) -> dict[str, Any]:
-    """One record per slot row. A record's context is the first of its fields' contexts with a
-    letter; equal contexts (and lists, whose slots share one heading) are sent once on top."""
+    """One record per slot row. A record's context is its table row label (`row_label`), else the
+    first of its fields' contexts with a letter; equal contexts (and lists, whose slots share one
+    heading) are sent once on top."""
     rows = [list(map(bounded_field, row)) for row in group]
-    contexts = [next((f.context for f in row if has_letter(f.context)), None) for row in rows]
+    contexts = [
+        row_label(row) or next((f.context for f in row if has_letter(f.context)), None)
+        for row in rows
+    ]
     is_list = all(len(row) == 1 for row in group)
     keyed = len(set(contexts)) > 1 and not is_list
     records = []
@@ -302,6 +323,32 @@ async def extract_batch(llm: LLMClient, fields: list[IRField], hits: list[Hit]) 
         {"role": "user", "content": f"Slots:\n{spec}\n\nChunks:\n\n{sources}"},
     ]
     return await complete_json(llm, messages, LLMSlotValues)
+
+
+async def align_table(
+    llm: LLMClient, spec: dict[str, Any], think_budget: int | None = None
+) -> LLMTableAlign:
+    """One call matching a keyed template table's rows and columns to a source table."""
+    messages = [
+        {"role": "system", "content": load_prompt("table_align")},
+        {"role": "user", "content": json.dumps(spec, ensure_ascii=False)},
+    ]
+    return await complete_json(
+        llm, messages, LLMTableAlign, think=think_budget is not None, think_budget=think_budget
+    )
+
+
+async def rate_cards(
+    llm: LLMClient, spec: dict[str, Any], think_budget: int | None = None
+) -> LLMRatings:
+    """One call naming, per card, the phrase of a rating sentence that names its item."""
+    messages = [
+        {"role": "system", "content": load_prompt("rating_align")},
+        {"role": "user", "content": json.dumps(spec, ensure_ascii=False)},
+    ]
+    return await complete_json(
+        llm, messages, LLMRatings, think=think_budget is not None, think_budget=think_budget
+    )
 
 
 async def extract_records(

@@ -236,6 +236,33 @@ def test_one_figure_in_two_cells_of_a_row_is_partial_unless_stated_twice():
     assert {r.status for r in results.values()} == {"populated"}
 
 
+def test_two_template_rows_citing_one_source_row_are_partial():
+    from doc_intel.mapping.engine import _keyed_rows
+
+    fields = _row(1) + _row(5) + _row(3)
+    line = "| Benefits accepted | AED 3.50m minimum | AED 3.84m |"
+    other = "| Off-PO invoices | 5.0% maximum | 6.8% |"
+
+    def cited(fid, value, quote, row_id):
+        r = _res(fid, value, quote)
+        ev = r.evidence[0].model_copy(update={"row_id": row_id})
+        return r.model_copy(update={"evidence": [ev]})
+
+    results = {
+        "t1": cited("t1", 3.5, line, "T1-R1"),
+        "a1": cited("a1", 3.84, line, "T1-R1"),
+        "t5": cited("t5", 3.5, line, "T1-R1"),  # row 5 copies row 1's source row, one cell only
+        "a5": cited("a5", 6.8, other, "T1-R5"),
+        "t3": cited("t3", 5.0, other, "T1-R5"),
+        "a3": cited("a3", 6.8, other, "T1-R5"),
+    }
+    _keyed_rows(fields, results)
+    assert {k: results[k].status for k in results} == dict.fromkeys(results, "partial")
+    ok = {k: cited(k, results[k].value, line, "T1-R1") for k in ("t1", "a1")}
+    _keyed_rows(_row(1), ok)
+    assert {r.status for r in ok.values()} == {"populated"}
+
+
 def test_two_rows_of_a_table_with_the_same_values_are_partial():
     from doc_intel.mapping.engine import _keyed_rows
 

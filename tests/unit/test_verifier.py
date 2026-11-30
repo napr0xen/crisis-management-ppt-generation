@@ -278,3 +278,22 @@ def test_source_text_first_matching_quote_wins_and_skips_other_numbers():
     assert source_text(1250, "number", quotes) == "1,250"
     assert source_text(1250, "number", ["nothing", "also 1250 people"]) == "1250"
     assert source_text(5, "number", ["COVID-19 case 5"]) == "5"
+
+
+@pytest.mark.parametrize(
+    "text, wrong",
+    [
+        ("The balance increased from 444,132.10 $ to 402,031.45 $ over the month.", True),
+        ("The balance fell from 444,132.10 to 402,031.45.", False),
+        ("Spend rose from AED 53.2m to AED 58.6m year on year.", False),
+        ("Headcount dropped from 40 to 52 staff.", True),
+        ("El saldo aumentó de 444.132,10 $ a 402.031,45 $.", True),
+        ("El saldo disminuyó de 444.132,10 $ a 402.031,45 $.", False),
+        ("Savings were 3.84m against a 3.50m target.", False),
+        ("Revenue rose from AED 900K to AED 1.2M.", False),  # other magnitudes: not compared
+    ],
+)
+def test_a_sentence_whose_direction_contradicts_its_numbers_is_caught(text, wrong):
+    from doc_intel.mapping.verifier import contradicts_direction
+
+    assert contradicts_direction(text) is wrong

@@ -48,6 +48,7 @@ from doc_intel.mapping.extractor import (
     MAX_CHART_POINTS,
     MAX_PRIMARY_HITS,
     PROMPT_OVERHEAD_TOKENS,
+    align_table,
     bounded_field,
     check_candidates,
     check_roles,
@@ -57,6 +58,8 @@ from doc_intel.mapping.extractor import (
     extract_records,
     extract_rows,
     hit_budget,
+    rate_cards,
+    row_label,
     synthesize,
 )
 from doc_intel.mapping.retriever import Retriever, select_context
@@ -89,6 +92,7 @@ from doc_intel.mapping.verifier import (
     anchored_span,
     bound_labels,
     canonical_value,
+    contradicts_direction,
     derived_in_quotes,
     is_amount,
     loose_span,
@@ -199,6 +203,41 @@ def sibling_headings(fields: list[IRField]) -> dict[str, list[str]]:
         f.field_id: [h[:_MAX_HEADING] for h in by_unit[_unit(f)] if h != f.context][:_MAX_SIBLINGS]
         for f in fields
         if f.context
+    } | table_row_headings(fields)
+
+
+def _keyed_table_rows(fields: list[IRField]) -> list[list[IRField]]:
+    """Rows of a native table keyed by a static row label (`row_label`), each with 2+ field cells
+    in column order, when the table has 2+ such rows with distinct labels."""
+    tables: dict[str, dict[int, list[IRField]]] = {}
+    for f in fields:
+        if f.write_mode in ("fill_cell", "replace_text") and (m := _CELL.match(f.anchor_id)):
+            tables.setdefault(m[1], {}).setdefault(int(m[2]), []).append(f)
+    out = []
+    for rows in tables.values():
+        keyed = [
+            sorted(row, key=lambda f: int(_CELL.match(f.anchor_id)[3]))  # type: ignore[index]
+            for _, row in sorted(rows.items())
+            if row_label(row)
+        ]
+        if len(keyed) >= 2 and len({row_label(r) for r in keyed}) == len(keyed):
+            out += keyed
+    return out
+
+
+def table_row_headings(fields: list[IRField]) -> dict[str, list[str]]:
+    """field_id -> the other row labels of its keyed table, for a keyed row's records call."""
+    rows = _keyed_table_rows(fields)
+    table = {f.field_id: _CELL.match(f.anchor_id)[1] for row in rows for f in row}  # type: ignore[index]
+    labels: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        labels[table[row[0].field_id]].append(str(row_label(row)))
+    return {
+        f.field_id: [h[:_MAX_HEADING] for h in labels[table[f.field_id]] if h != row_label(row)][
+            :_MAX_SIBLINGS
+        ]
+        for row in rows
+        for f in row
     }
 
 
@@ -301,6 +340,9 @@ def row_groups(fields: list[IRField]) -> list[list[list[IRField]]]:
     taken = {f.field_id for g in sets for row in g for f in row}
     rest = [f for f in fields if f.field_id not in taken]
     groups = [*tiles, *_slot_grids(rest), *_cell_grids(rest)]
+    taken |= {f.field_id for g in groups for row in g for f in row}
+    # a keyed table row is one one-row group: one measure per call, its siblings the other rows
+    groups += [[row] for row in _keyed_table_rows([f for f in rest if f.field_id not in taken])]
     groups += [[[f]] for f in fields if f.expected_type in _ROW_TYPES]
     order = {f.field_id: i for i, f in enumerate(fields)}
     return sorted(groups, key=lambda g: min(order[f.field_id] for row in g for f in row))
@@ -537,7 +579,7 @@ _ESCALATED: ContextVar[set[Hashable] | None] = ContextVar("escalated", default=N
 # the escalations one `map_fields` run made: the same rejection is never sent to the model twice
 _FUTILE: ContextVar[list[int] | None] = ContextVar("futile", default=None)
 # consecutive escalations of one `map_fields` run that changed no status (the circuit breaker)
-STRUCTURED_THINK_TOKENS = 512  # a figure, level or label needs no long reasoning
+STRUCTURED_THINK_TOKENS = 1024  # a figure, level or count; 512 cut every live retry short
 
 
 UNFIXABLE_CODES = frozenset({"quote_not_in_chunk"})  # a citation slip, not a wrong value
@@ -740,6 +782,8 @@ async def _synthesized(
         text = _BULLET.sub("", cand.value.strip())
         if _off_topic_contact(field, [e.quote for e in quotes]):
             continue  # written from a signature or contact sheet the slot never asked about
+        if contradicts_direction(text):
+            continue  # "rose from A to B" with B below A: the summary reversed the source
         if backing := _backing(text, [e.quote for e in quotes], field.mode == "synthesis"):
             weak |= backing == "weak"
             evidence += [e.model_copy(update={"item": len(values) if lists else 0}) for e in quotes]
@@ -1578,6 +1622,16 @@ def _off_topic_contact(field: IRField, texts: Sequence[str]) -> bool:
     return bool(texts) and not asks and all(_CONTACT.search(t) for t in texts)
 
 
+# shortcut: EN words a source uses to mark a figure or label as no longer current ("previous"
+# is left out: "Previous balance" is a statement's opening balance); add a language's words when
+# a source needs them.
+_MAX_LABEL_WORDS = 8  # a title, period or name; a sentence's "as noted earlier" is not a marker
+_STALE = re.compile(
+    r"(?i)\b(?:earlier|superseded|outdated|obsolete|draft|legacy|stale|for comparison only|"
+    r"do not (?:use|lift|quote)|no longer)\b"
+)
+
+
 def _rejection(
     field: IRField, hits: list[Hit], value: Any, evidence: list[Evidence]
 ) -> tuple[str, str] | None:
@@ -1603,6 +1657,12 @@ def _rejection(
     if note := _rule_note(field, value, evidence, hits):
         return "slot_rule", note
     quotes = [e.quote for e in evidence]
+    label = isinstance(value, str) and len(value.split()) <= _MAX_LABEL_WORDS
+    if label and not typed and quotes and all(_STALE.search(q) for q in quotes):
+        return "stale_marked", (
+            f"the source marks {shown} as earlier, draft or superseded; give the current value "
+            "it states, or reply not_found."
+        )
     if _restates_spec(field, value, quotes):
         return "echoes_spec", (
             f"{shown} restates the slot's own description; copy or summarise what the source "
@@ -1777,6 +1837,189 @@ def _group_query(group: list[list[IRField]]) -> str:
         query += f" {hint}"  # paired grids (receipts / payments) on one slide must not collide
     heading = _group_heading(group)
     return f"{heading}: {query}" if heading else query
+
+
+# shortcut: EN level and RAG colour words; add a language's words when a source needs them.
+_LEVEL_SLOT = re.compile(r"(?i)\b(?:level|rating|severity|priority)\b")
+_LEVEL = {"high": "High", "medium": "Medium", "low": "Low"}
+_LEVEL_WORD = re.compile(r"(?i)(?<!\w)(high|medium|low|red|amber|green)(?!\w)")
+_MAX_RATING_SENTENCES = 6
+
+
+def _level_field(row: list[IRField]) -> IRField | None:
+    found = [f for f in row if _LEVEL_SLOT.search(f"{f.label} {_token(f)}")]
+    return found[0] if len(found) == 1 else None
+
+
+def _rating_sentences(hits: list[Hit]) -> list[tuple[Hit, str]]:
+    """Verbatim sentences of the hits stating two or more level or colour words."""
+    out: list[tuple[Hit, str]] = []
+    for h in hits:
+        for sentence in re.split(r"(?<=[.;!?])\s+|\n", h.text):
+            sentence = sentence.strip()
+            if (
+                len(_LEVEL_WORD.findall(sentence)) >= 2
+                and MIN_QUOTE_CHARS <= len(sentence) <= MAX_QUOTE_CHARS
+                and all(sentence != t for _, t in out)
+            ):
+                out.append((h, sentence))
+    return out[:_MAX_RATING_SENTENCES]
+
+
+def _rated_level(sentence: str, phrase: str) -> str | None:
+    """The one level the clause naming `phrase` states ("red/high for <phrase>"), else None."""
+    s, p = normalize(sentence), normalize(phrase)
+    found = list(re.finditer(rf"(?<!\w){re.escape(p)}(?!\w)", s)) if p else []
+    if len(found) != 1:
+        return None
+    at = found[0].start()
+    clause = re.split(r"[,;:]", s[:at])[-1]
+    colour = {v: k for k, v in _LEVEL_COLOUR.items()}
+    levels = {colour.get(w.lower(), w.lower()) for w in _LEVEL_WORD.findall(clause)}
+    return _LEVEL[levels.pop()] if len(levels) == 1 else None
+
+
+async def _rated_cards(
+    ctx: TenantContext,
+    rows: list[list[IRField]],
+    docs: list[uuid.UUID],
+    retriever: Retriever,
+    llm: LLMClient,
+) -> tuple[dict[str, FieldMappingResult], dict[int, str]]:
+    """A keyed card set with one level slot per card: the cards matched to a rating sentence's
+    phrases in one call; a card's level is read by code from its phrase's clause and verified as
+    that sentence. Returns the level results and, per card number, its phrase."""
+    names = [str(_level_field(row).context or _level_field(row).label) for row in rows]  # type: ignore[union-attr]
+    query = f"{' '.join(names)} rating high medium low red amber green"
+    sentences = _rating_sentences(await _retrieve(ctx, query, docs, retriever))
+    if not sentences:
+        return {}, {}
+    spec = {
+        "cards": [{"n": n, "name": name} for n, name in enumerate(names, 1)],
+        "sentences": [{"s": i, "text": t} for i, (_, t) in enumerate(sentences, 1)],
+    }
+    try:
+        reply = await rate_cards(llm, spec, STRUCTURED_THINK_TOKENS)
+    except LLMInvalidOutput:  # a transport LLMError propagates: the worker retries
+        return {}, {}
+    given = Counter(normalize(r.phrase) for r in reply.ratings)
+    results: dict[str, FieldMappingResult] = {}
+    phrases: dict[int, str] = {}
+    for r in reply.ratings:
+        if (
+            not (1 <= r.n <= len(rows) and 1 <= r.s <= len(sentences))
+            or given[normalize(r.phrase)] > 1
+        ):
+            continue
+        hit, sentence = sentences[r.s - 1]
+        if (level := _rated_level(sentence, r.phrase)) is None:
+            continue
+        if (field := _level_field(rows[r.n - 1])) is None:
+            continue
+        phrases[r.n] = r.phrase.strip()
+        results[field.field_id] = FieldMappingResult(
+            field_id=field.field_id,
+            status="populated",
+            value=level,
+            evidence=[_evidence_at(hit, sentence)],
+            confidence=CONF_TEXT,
+            missing_reason=None,
+            checked_documents=docs,
+            conflict_details=None,
+            provenance="rag",
+        )
+    log.info("cards_rated", cards=len(rows), rated=len(results))
+    return results, phrases
+
+
+_MAX_ALIGN_TABLES, _MAX_ALIGN_ROWS, _MAX_ALIGN_CELL = 6, 40, 60
+
+
+async def _aligned_table(
+    ctx: TenantContext,
+    rows: list[list[IRField]],
+    docs: list[uuid.UUID],
+    retriever: Retriever,
+    llm: LLMClient,
+) -> dict[str, FieldMappingResult]:
+    """A keyed template table matched to one source table in one call: each template row gets at
+    most one source row (a row given twice is given to neither), each column a header; code reads
+    the cells and verifies them as row evidence. A row whose every typed cell is read is
+    `populated`; any other row is left for its records call."""
+    found = [
+        t
+        for t in tables(await retriever.table_chunks(ctx, docs))
+        if t.complete and len(t.headers) >= 2 and len(t.rows) >= 2
+    ][:_MAX_ALIGN_TABLES]
+    if not found:
+        return {}
+    col = {f.field_id: int(_CELL.match(f.anchor_id)[3]) for row in rows for f in row}  # type: ignore[index]
+    heads = {col[f.field_id]: (f.context or "").rsplit(" / ", 1)[-1] for row in rows for f in row}
+    spec = {
+        "template": {
+            "rows": [{"n": n, "label": row_label(row)} for n, row in enumerate(rows, 1)],
+            "columns": [{"n": c, "label": h} for c, h in sorted(heads.items())],
+        },
+        "sources": [
+            {
+                "table_id": t.table_id,
+                "headers": list(t.headers),
+                "rows": [
+                    {"row_id": r.id, "cells": [v[:_MAX_ALIGN_CELL] for v in r.cells.values()]}
+                    for _, r in t.rows[:_MAX_ALIGN_ROWS]
+                ],
+            }
+            for t in found
+        ],
+    }
+    try:
+        reply = await align_table(llm, spec, STRUCTURED_THINK_TOKENS)
+    except LLMInvalidOutput:  # a transport LLMError propagates: the worker retries
+        return {}
+    source = {r.id: (t, hit, r) for t in found for hit, r in t.rows}
+    picked = {a.n: a.row_id for a in reply.rows if a.row_id in source}
+    given = Counter(picked.values())
+    picked = {n: i for n, i in picked.items() if given[i] == 1}
+    tables_used = Counter(source[i][0].table_id for i in picked.values())
+    if not tables_used:
+        return {}
+    table_id = tables_used.most_common(1)[0][0]
+    header = {a.n: a.header for a in reply.columns if a.n in heads and a.header}
+    used = Counter(header.values())
+    header = {n: h for n, h in header.items() if used[h] == 1}  # one header, one column
+    results: dict[str, FieldMappingResult] = {}
+    for n, row in enumerate(rows, 1):
+        if n not in picked or source[picked[n]][0].table_id != table_id:
+            continue
+        table, hit, src = source[picked[n]]
+        evidence = _row_evidence(table, ((hit, src, None),))
+        if evidence is None:
+            continue
+        read = {}
+        for f in row:
+            cell = src.cells.get(header.get(col[f.field_id]) or "", "").strip()
+            if cell and (value := _convert(cell, f.expected_type)):
+                read[f.field_id] = value[0]
+        typed = [f for f in row if f.expected_type in TYPED_TYPES]
+        if not typed or any(f.field_id not in read for f in typed):
+            continue
+        for f in row:
+            if f.field_id not in read:
+                results[f.field_id] = _missing(f, "not_found_by_llm", docs)
+                continue
+            results[f.field_id] = FieldMappingResult(
+                field_id=f.field_id,
+                status="populated",
+                value=read[f.field_id],
+                evidence=evidence,
+                confidence=CONF_TYPED if f.expected_type in TYPED_TYPES else CONF_TEXT,
+                missing_reason=None,
+                checked_documents=docs,
+                conflict_details=None,
+                provenance="rag",
+            )
+    log.info("table_aligned", rows=len(rows), aligned=sum(r[0].field_id in results for r in rows))
+    return results
 
 
 async def map_group(
@@ -2001,12 +2244,23 @@ def _log_short(kind: str, rows: int, returned: int, hits: list[Hit], not_found: 
     )
 
 
+# a level word and the colour a RAG rating writes for it (read only in a rated clause)
+_LEVEL_COLOUR = {"high": "red", "medium": "amber", "low": "green"}
+
+
 def _supports(expected_type: str, cell: str, quote: str) -> bool:
     if expected_type in TYPED_TYPES:
         return _convert(cell, expected_type) is not None and value_in_quotes(
             cell, expected_type, [quote]
         )
-    return normalize(cell) in normalize(quote)
+    c, q = normalize(cell), normalize(quote)
+    if len(c.split()) > 3:
+        return c in q
+    return _has_words(c, q)  # a short cell is whole words: "High" is not in "highway"
+
+
+def _has_words(words: str, text: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(words)}(?!\w)", text) is not None
 
 
 def _mixed_rows(
@@ -2141,8 +2395,13 @@ _NUMERIC = ("number", "currency", "percent")
 def _restates(text: str, numbers: set[Any]) -> bool:
     """A caption that is only a sibling's number with its currency, unit or magnitude ("AED
     182.4M", "4.6 days", "91%"), not a measure's name ("Top 5 suppliers" names one)."""
+    return canonical_value(text, "number") in numbers and _figure(text)
+
+
+def _figure(text: str) -> bool:
+    """`text` is one number with at most one unit or currency word: a figure, not a name."""
     words = [w for w in _UNIT_WORD.findall(text) if w.casefold() not in _MAGNITUDES]
-    return canonical_value(text, "number") in numbers and len(words) <= 1
+    return canonical_value(text, "number") is not None and len(words) <= 1
 
 
 def _same_figure(a: Value, b: Value) -> bool:
@@ -2194,8 +2453,12 @@ def _record_results(
             elif value is None or (
                 anchor not in by and all(any(_same_span(spans[s], o) for o in others) for s in by)
             ):
-                loose |= value is None  # an unsupported cell; a shifted one is just dropped
+                # an unsupported cell; a shifted one is just dropped; a status code computes
+                loose |= value is None and field.status_rule is None
                 results[field.field_id] = _missing(field, "evidence_failed_verification", docs)
+                _log_rejected(
+                    field.field_id, ["cell_not_in_quote" if value is None else "cell_shifted"]
+                )
             elif any(
                 normalize(str(v)) == normalize(str(value[0]))
                 or (field.card and _same_figure(v, value[0]))
@@ -2204,13 +2467,17 @@ def _record_results(
                 # one source value never fills two slots of one tile (a value and its caption),
                 # also in two forms ("3.84m" and "AED 3.84m")
                 results[field.field_id] = _missing(field, "evidence_failed_verification", docs)
+                _log_rejected(field.field_id, ["cell_repeated"])
             else:
                 kept[j] = (value[0], by)
                 loose |= anchor not in by
         numbers = {v for j, (v, _) in kept.items() if types[i][j] in _NUMERIC}
+        named = {g.context for g in row_fields if g.context and _SLOT.match(_token(g))}
         for j in [j for j, (v, _) in kept.items() if row_fields[j].card and types[i][j] == "text"]:
-            if _restates(str(kept[j][0]), numbers):
+            caption = _token(row_fields[j]) in named  # the measure `[Value N]` took as context
+            if _restates(str(kept[j][0]), numbers) or (caption and _figure(str(kept[j][0]))):
                 del kept[j]
+                _log_rejected(row_fields[j].field_id, ["caption_figure"])
                 results[row_fields[j].field_id] = _missing(
                     row_fields[j], "evidence_failed_verification", docs
                 )
@@ -2765,6 +3032,16 @@ async def _map_fields(
     ranked = _ranking_slots(fields)
     shared_binding = _Shared(series=_series(fields, ranked))
     groups = {f.field_id: g for g in row_groups(plain) for row in g for f in row}
+    keyed_rows: dict[str, list[list[IRField]]] = defaultdict(list)
+    for row in _keyed_table_rows(plain):
+        keyed_rows[_CELL.match(row[0].anchor_id)[1]].append(row)  # type: ignore[index]
+    keyed_table = {f.field_id: t for t, rows in keyed_rows.items() for row in rows for f in row}
+    aligned: set[str] = set()
+    rating_sets = [
+        rows for rows in _tile_groups(plain) if _keyed(rows) and all(map(_level_field, rows))
+    ]
+    rating_set = {f.field_id: k for k, rows in enumerate(rating_sets) for row in rows for f in row}
+    rated: set[int] = set()
     shared = shared_facts(fields)
     siblings = sibling_headings(fields)
     loose: dict[object, list[IRField]] = {}
@@ -2787,6 +3064,24 @@ async def _map_fields(
     results: dict[str, FieldMappingResult] = {}
     by_fact: dict[tuple[str, str, str], FieldMappingResult] = {}
     for field in fields:
+        if (k := rating_set.get(field.field_id)) is not None and k not in rated:
+            rated.add(k)
+            levels, phrases = await _rated_cards(ctx, rating_sets[k], document_ids, retriever, llm)
+            results |= levels
+            cards = rating_sets[k]
+            named = {  # the source's own name for each card's item, in its heading
+                n: f"{_level_field(row).context} ({phrases[n]})" if n in phrases else None  # type: ignore[union-attr]
+                for n, row in enumerate(cards, 1)
+            }
+            for n, row in enumerate(cards, 1):
+                others = [h for m, h in named.items() if m != n and h]
+                for f in row:
+                    siblings[f.field_id] = [*others, *siblings.get(f.field_id, ())]
+                if named[n]:
+                    row = [f.model_copy(update={"context": named[n]}) for f in row]
+                    groups |= {
+                        f.field_id: [[f for f in row if f.field_id not in levels]] for f in row
+                    }
         if field.field_id in results:
             continue
         if on_field:
@@ -2801,6 +3096,19 @@ async def _map_fields(
                 rank=_slot_rank(field, ranked),
                 shared=shared_binding,
             )
+        elif field.field_id in keyed_table and keyed_table[field.field_id] not in aligned:
+            table = keyed_table[field.field_id]
+            aligned.add(table)
+            results |= await _aligned_table(ctx, keyed_rows[table], document_ids, retriever, llm)
+            if field.field_id not in results:
+                results |= await map_group(
+                    ctx,
+                    groups.get(field.field_id, [[field]]),
+                    document_ids,
+                    retriever,
+                    llm,
+                    siblings.get(field.field_id, ()),
+                )
         elif field.field_id in groups:
             results |= await map_group(
                 ctx,
@@ -2834,13 +3142,79 @@ async def _map_fields(
         if on_field:
             await on_field(len(results), "")
     await _prose_fallback(ctx, fields, results, document_ids, retriever, llm, siblings)
+    captions = {(_unit(f), f.card, _token(f)) for f in fields if f.card and _token(f)}
+    for f in fields:  # a card's `[Value N]` its record missed: once alone, its caption as context
+        r = results[f.field_id]
+        captioned = (_unit(f), f.card, f.context) in captions and _SLOT.match(_token(f))
+        if captioned and _unfilled(r) and f.mode != "derived":
+            results[f.field_id] = await map_field(
+                ctx, f, document_ids, retriever, llm, siblings.get(f.field_id, ())
+            )
     _check_ranks(fields, results, ranked)
     rejected = await _check_slot_roles(llm, fields, results, shared)
     ungrouped = [f for f in fields if f.field_id in rejected and f.field_id not in groups]
     await _retry_roles(ctx, ungrouped, fields, rejected, document_ids, retriever, llm, results)
     _keyed_rows(fields, results)
     computed_statuses(fields, results)
+    template_agenda(fields, results)
+    template_captions(fields, results)
     return {f.field_id: results[f.field_id] for f in fields}
+
+
+def _template_fill(r: FieldMappingResult, value: str) -> FieldMappingResult:
+    """The deck's own words in a slot no source fills: `partial`, `template` provenance."""
+    return r.model_copy(
+        update={
+            "status": "partial",
+            "value": value,
+            "confidence": CONF_PARTIAL,
+            "missing_reason": "insufficient_evidence",
+            "provenance": "template",
+        }
+    )
+
+
+def _unfilled(r: FieldMappingResult) -> bool:
+    return r.status == "missing" and r.provenance == "rag"  # never a value the user cleared
+
+
+def template_captions(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """A card caption (`[Total spend]`, the context its `[Value N]` took at IR build) that no
+    source names keeps its template label."""
+    named = {
+        (_unit(f), f.card, f.context)
+        for f in fields
+        if f.card and f.context and _SLOT.match(_token(f))
+    }
+    for f in fields:
+        if f.card and (_unit(f), f.card, _token(f)) in named and _unfilled(results[f.field_id]):
+            results[f.field_id] = _template_fill(results[f.field_id], _token(f))
+
+
+def _token(f: IRField) -> str:
+    return (f.constraints.token or "").strip("{}[]<> ") if f.write_mode == "replace_token" else ""
+
+
+# shortcut: EN/ES agenda words; add a language's words when a template needs them.
+_AGENDA = re.compile(r"(?i)\b(?:agenda|contents|outline|índice|indice|temario)\b")
+
+
+def template_agenda(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """An agenda slot no source states: the other headings of its slide, joined while they fit,
+    `partial` with `template` provenance (the deck's own words, never a source fact)."""
+    heads = sibling_headings(fields)
+    for f in fields:
+        r = results[f.field_id]
+        agenda = _AGENDA.search(f"{f.label} {f.context or ''}")
+        if f.mode != "synthesis" or not _unfilled(r) or not agenda:
+            continue
+        picked: list[str] = []
+        for h in heads.get(f.field_id, []):
+            if f.fit_chars and len(" · ".join([*picked, h])) > f.fit_chars:
+                break
+            picked.append(h)
+        if len(picked) >= 2:
+            results[f.field_id] = _template_fill(r, " · ".join(picked))
 
 
 def _demote(results: dict[str, FieldMappingResult], fid: str) -> None:
@@ -2907,6 +3281,18 @@ def _keyed_rows(fields: list[IRField], results: dict[str, FieldMappingResult]) -
         twins = [k for k, v in values.items() if k[0] == table and v == vals]
         if len(vals) >= 2 and len(twins) > 1:
             for key in twins:
+                for f in rows[key]:
+                    _demote(results, f.field_id)
+    # one source row cited by two template rows: at most one of them is that row's measure
+    cited_by: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    for key, cells in rows.items():
+        for f in cells:
+            for e in results[f.field_id].evidence:
+                if e.row_id:
+                    cited_by[(key[0], e.row_id)].add(key)
+    for keys in cited_by.values():
+        if len(keys) > 1:
+            for key in keys:
                 for f in rows[key]:
                     _demote(results, f.field_id)
 

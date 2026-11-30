@@ -390,3 +390,41 @@ def bound_labels(
         (_DIGIT_OR_BREAK.split(t[:a])[-1], _DIGIT_OR_BREAK.split(t[b:])[0])
         for t, a, b in _spans(value, value_type, quotes)
     ]
+
+
+# shortcut: EN/ES rise and fall verbs; add a language's verbs when a source needs them.
+_RISE = (
+    "increased|increases|rose|rises|grew|grows|climbed|aumentó|aumento|subió|subio|creció|crecio"
+)
+_FALL = (
+    "decreased|decreases|fell|falls|dropped|drops|declined|declines|disminuyó|disminuyo|bajó|cayó"
+)
+_MOVE = re.compile(rf"(?i)\b(?:(?P<rise>{_RISE})|{_FALL})\b")
+_FROM_TO = re.compile(
+    r"(?i)^.{0,40}?\b(?:from|de|desde)\s+(?P<a>.{1,40}?)\s+(?:to|a|hasta)\s+(?P<b>.+)"
+)
+
+
+_MAGNITUDE_SUFFIX = re.compile(r"(?i)\d\s*(k|m|mn|bn|b|thousand|million|billion)\b")
+
+
+def _magnitude(text: str) -> str:
+    m = _MAGNITUDE_SUFFIX.search(text)
+    return m[1].casefold() if m else ""
+
+
+def contradicts_direction(text: str) -> bool:
+    """A sentence says a figure rose (fell) "from A to B" while B is below (above) A: a written
+    summary that reversed the source's direction."""
+    s = normalize(text)
+    for move in _MOVE.finditer(s):
+        if not (m := _FROM_TO.match(s[move.end() :])):
+            continue
+        a = _number_spans(m["a"], _NUMBER)
+        b = _number_spans(m["b"], _NUMBER)
+        if a and b and _magnitude(m["a"]) != _magnitude(m["b"]):
+            continue  # "900K to 1.2M": unscaled suffixes, the numbers are not comparable
+        if a and b and a[-1][0] != b[0][0]:
+            if (b[0][0] > a[-1][0]) != bool(move["rise"]):
+                return True
+    return False

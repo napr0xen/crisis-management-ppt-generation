@@ -2,6 +2,8 @@
 restates its tile's number, and a sideways table's count verified in the batch. Each on two
 unrelated domains."""
 
+import json
+
 import pytest
 
 from doc_intel.llm.prompts import load_prompt
@@ -196,3 +198,83 @@ async def test_a_word_in_a_date_typed_cell_stays_missing():
     results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
     assert results["c1_1"].missing_reason == "evidence_failed_verification"
     assert (results["c2_1"].status, results["c2_1"].value) == ("populated", "2026-03-04")
+
+
+@pytest.mark.parametrize("name", ["field_extract", "slot_values", "slot_records"])
+def test_extraction_prompts_skip_values_the_source_marks_superseded(name):
+    rule = load_prompt(name)
+    assert "superseded" in rule and "for comparison only" in rule and "unless the slot" in rule
+
+
+def test_the_caption_rule_also_covers_a_generic_numbered_value_slot():
+    rule = load_prompt("slot_records")
+    assert "a generic numbered slot such as `Value 1`" in rule
+    assert "holds that measure's figure" in rule
+
+
+# ---- Phase 39: a caption holding a figure, a level word, a computed status cell ---------------
+
+
+async def test_a_text_caption_holding_a_figure_is_dropped_and_keeps_its_template_label():
+    hit = _hit("Posted invoices were AED 58.6m; the eligible base is AED 55.3m.")
+    quote = "Posted invoices were AED 58.6m; the eligible base is AED 55.3m."
+    tiles = [
+        _slot("v1", "[Value 1]", card="1.1", context="Total spend"),
+        _slot("n1", "[Total spend]", card="1.1"),
+        _slot("v2", "[Value 2]", card="1.2", context="Eligible base"),
+        _slot("n2", "[Eligible base]", card="1.2"),
+    ]
+    one = _records_reply([(1, ["AED 55.3m", "AED 58.6m"], [(hit, quote)])])
+    two = _records_reply([(1, ["AED 55.3m", ""], [(hit, quote)])])
+    llm = FakeLLM(one, two, *[two] * 4)
+    results = await map_fields(CTX, tiles, DOCS, FakeRetriever([hit]), llm)
+    assert (results["n1"].value, results["n1"].provenance) == ("Total spend", "template")
+
+
+@pytest.mark.parametrize(
+    "cell, quote, ok",
+    [
+        ("High", "red/high for dependence on the proprietary diagnostics support route", True),
+        ("Low", "Green Energy Ltd renewed its contract.", False),  # a colour is no rating here
+        ("High", "the highway contract was renewed", False),
+        ("Medium", "red/high for the inverter cards", False),
+        ("North depot", "north depot handled 14 loads", True),
+        ("handled 14 loads at the north depot", "Handled 14 loads at the North depot", True),
+    ],
+)
+def test_a_short_text_cell_matches_a_word_in_any_case_and_a_level_its_colour(cell, quote, ok):
+    from doc_intel.mapping.engine import _supports
+
+    assert _supports("text", cell, quote) is ok
+
+
+def test_records_prefer_the_items_own_table_row_over_prose():
+    assert "its own row in a source table" in load_prompt("slot_records")
+
+
+async def test_a_card_value_its_record_leaves_missing_is_mapped_alone_with_its_caption():
+    from tests.unit.test_mapping_engine import _cand
+
+    quote = "Posted invoices were AED 58.6m for the nine months."
+    hit = _hit(quote)
+    tiles = [
+        _slot("v1", "[Value 1]", card="1.1", context="Total spend"),
+        _slot("n1", "[Total spend]", card="1.1"),
+        _slot("v2", "[Value 2]", card="1.2", context="Savings delivered"),
+        _slot("n2", "[Savings delivered]", card="1.2"),
+    ]
+    empty = _records_reply([], not_found=True)
+    alone = json.dumps(
+        {"candidates": [_cand("AED 58.6m", (hit, quote))], "not_found": False, "incomplete": False}
+    )
+    nothing = json.dumps({"candidates": [], "not_found": True, "incomplete": False})
+    match = json.dumps({"checks": [{"about": "spend", "match": True}]})  # the sibling-heading check
+    llm = FakeLLM(empty, empty, alone, match, nothing, *[nothing] * 4)
+    out = await map_fields(CTX, tiles, DOCS, FakeRetriever([hit]), llm)
+    assert (out["v1"].status, out["v1"].value) == ("populated", "AED 58.6m")
+    single = [c for c in llm.calls if c[0][0]["content"] == load_prompt("field_extract")]
+    assert single and "Total spend" in single[0][0][1]["content"]
+
+
+def test_a_title_slot_takes_the_documents_own_title():
+    assert "the document's own title" in load_prompt("slot_values")

@@ -81,6 +81,9 @@ class FakeRetriever:
         self.opening_calls.append(list(document_ids))
         return list(self.opening_hits)
 
+    async def table_chunks(self, ctx, document_ids):
+        return [h for h in self.hits if h.rows]
+
 
 def _field(expected_type="text", fid="f", **constraints):
     return IRField(

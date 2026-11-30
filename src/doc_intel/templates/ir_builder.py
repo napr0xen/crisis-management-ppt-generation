@@ -37,7 +37,7 @@ from doc_intel.templates.schemas import (
 
 log = structlog.get_logger()
 
-IR_BUILDER_VERSION = 13  # bump when build_ir output changes, so library templates are re-extracted
+IR_BUILDER_VERSION = 14  # bump when build_ir output changes, so library templates are re-extracted
 
 # Logged ids must be structural: xlsx ids hold the sheet name, sdt ids the control's tag, and an
 # unknown anchor_id is free LLM text; anything else in quotes is logged as '?'.
@@ -467,6 +467,31 @@ def _caption_types(fields: list[IRField], by_id: dict[str, Anchor]) -> list[IRFi
     ]
 
 
+def _caption_context(fields: list[IRField], by_id: dict[str, Anchor]) -> list[IRField]:
+    """A numbered token (`[Value 1]`) with no context in a card with exactly one other token
+    (`[Total spend]`) takes that caption as its context: "Value 1" alone names no measure."""
+
+    def token(f: IRField) -> str:
+        return (f.constraints.token or "").strip("{}[]<> ")
+
+    by_card: dict[tuple[str, str], list[IRField]] = {}
+    for f in fields:
+        a = by_id[f.anchor_id]
+        if f.write_mode == "replace_token" and a.card and token(f):
+            slide = _SLIDE.match(a.anchor_id)
+            by_card.setdefault((slide[1] if slide else "", a.card), []).append(f)
+    caption = {}
+    for members in by_card.values():
+        numbered = [f for f in members if _TRAILING_ORDINAL.search(token(f))]
+        others = [f for f in members if f not in numbered]
+        if len(others) == 1 and has_letter(token(others[0])):
+            caption.update({f.field_id: token(others[0]) for f in numbered if not f.context})
+    return [
+        f.model_copy(update={"context": caption[f.field_id]}) if f.field_id in caption else f
+        for f in fields
+    ]
+
+
 def _empty_tables(amap: AnchorMap, fields: list[IRField], used: set[str]) -> list[IRField]:
     """A `fill_table_rows` field for each native table no field touches whose header row names
     every column and whose body is empty: such a table is a slot the IR model sometimes skips."""
@@ -620,8 +645,13 @@ def _slot_key(f: IRField) -> tuple[str, str] | None:
 def _names_ranking(f: IRField) -> bool:
     """A numbered slot (`receipt_date_2`, `category_1_amount`) of a ranking or a breakdown: no
     source states which row is the k-th largest or a category's total, so code computes it."""
-    names = (f.label, f.field_id, *f.section_path, f.context or "")
-    return _slot_key(f) is not None and any(_RANK_WORDS & set(_padded(n).split()) for n in names)
+    # a heading names it anywhere; a label or id only as its first word ("Category 1"): a column
+    # named "Contract / category" in an upcoming-awards grid is a stated value (Phase 39)
+    heads = (*f.section_path, f.context or "")
+    first = {(_padded(n).split() or [""])[0] for n in (f.label, f.field_id)}
+    return _slot_key(f) is not None and (
+        any(_RANK_WORDS & set(_padded(n).split()) for n in heads) or bool(_RANK_WORDS & first)
+    )
 
 
 def _grid(f: IRField) -> tuple[tuple[str, str] | None, object]:
@@ -1021,6 +1051,7 @@ async def build_ir(
     # context and card are code-set, never the LLM's
     by_id = {a.anchor_id: a for a in amap.anchors}
     fields = [_with_anchor_data(f, by_id[f.anchor_id]) for f in _caption_types(fields, by_id)]
+    fields = _caption_context(fields, by_id)
     fields = _retype_amounts(fields)
     fields = [f.model_copy(update={"slot_type": slot_type(f)}) for f in fields]
     fields = _grid_headings(fields, amap.anchors)
