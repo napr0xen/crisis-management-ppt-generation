@@ -384,3 +384,21 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 **Consequences.**
 - Recall figures come from the offline bench, so they do not move with live-run variance; a regression claim still needs a control run.
 - Re-measure when the embedding model, chunking or the gold set changes.
+
+## ADR-021 — Speed work: prompt compression and lower think cap reverted, check memo kept (Phase 39 Phase 2)
+
+**Status:** Accepted (Phase 39, Phase 2). Extends ADR-020.
+
+**Context.** After accuracy was clean, the speed pass looked for fewer or cheaper LLM calls on the three live documents (Qwen3-14B-4bit on MLX), with no accuracy regression allowed.
+
+**Decision.**
+- Keep `check_memo`: byte-identical candidate, row and role check prompts are answered once per `map_fields` run (temperature 0, run-scoped). Live `_c2` wall-clock: HarbourLink -7%, finance -3%, procurement +4% (within run noise).
+- Revert prompt compression of `field_extract`, `slot_values`, `slot_records`: only 3-6% fewer words (about 1-2% prefill).
+- Revert the think cap 768; `STRUCTURED_THINK_TOKENS` stays 1024. The combined run (`_c1`) regressed HarbourLink wrong 5 to 12 and procurement avoidable 1 to 8. Replay: 512 changed 4/15 passage assignments, 768 changed 1/15.
+- `passage_assign.md` is not compressed (changed 4/15 assignments).
+- No skip of the assignment call for one row / one passage (the model may legitimately leave a row out).
+
+**Consequences.**
+- Prefill is dominated by the chunk context, not the instructions, so the lever is fewer calls, not smaller prompts.
+- Pros of the memo: no accuracy effect (same prompt, same answer), small gain. Cons: gain only where prompts repeat; run-scoped, so no cross-run saving.
+- Re-measure speed ideas with a control run (live variance is +-5 populated on finance).

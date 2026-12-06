@@ -394,6 +394,31 @@ def _spans(
     return found
 
 
+_PERCENT = re.compile(r"(?i) ?(?:%|per ?cent|por ?ciento|pp\b|points?\b|pts?\b)")
+_SENTENCE_END = re.compile(r"[.!?]\s")
+
+
+_PERCENT_NUMBER = re.compile(r"\d(?: ?%| ?per ?cent| ?por ?ciento)", re.I)
+
+
+def _sentence(text: str, a: int, b: int) -> str:
+    """The sentence of `text` around the span a:b."""
+    start = max((m.end() for m in _SENTENCE_END.finditer(text, 0, a)), default=0)
+    end = next((m.start() + 1 for m in _SENTENCE_END.finditer(text, b)), len(text))
+    return text[start:end]
+
+
+def percent_unmarked(value: str | int | float, quotes: list[str]) -> bool:
+    """A percent `value` read where the quotes write it with no percent marker, while they state
+    another number with one: the base of "82.4% of AED 55.3m", not the percent."""
+    spans = _spans(value, "percent", quotes)
+    return (
+        bool(spans)
+        and not any(_PERCENT.search(t[a:b]) or _PERCENT.match(t, b) for t, a, b in spans)
+        and any(_PERCENT_NUMBER.search(_sentence(t, a, b)) for t, a, b in spans)
+    )
+
+
 def source_text(value: str | int | float, value_type: str, quotes: list[str]) -> str | None:
     """The span of the first quote that states `value`, as the source wrote it (symbol, code,
     percent sign, DR/CR tag, date format), found with the same patterns `value_in_quotes`

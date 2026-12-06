@@ -54,6 +54,7 @@ from doc_intel.mapping.extractor import (
     assign_passages,
     bounded_field,
     check_candidates,
+    check_memo,
     check_roles,
     check_rows,
     extract,
@@ -104,6 +105,7 @@ from doc_intel.mapping.verifier import (
     is_amount,
     loose_span,
     normalize,
+    percent_unmarked,
     source_text,
     states_value,
     supported,
@@ -608,7 +610,10 @@ _ESCALATED: ContextVar[set[Hashable] | None] = ContextVar("escalated", default=N
 # the escalations one `map_fields` run made: the same rejection is never sent to the model twice
 _FUTILE: ContextVar[list[int] | None] = ContextVar("futile", default=None)
 # consecutive escalations of one `map_fields` run that changed no status (the circuit breaker)
-STRUCTURED_THINK_TOKENS = 1024  # a figure, level or count; 512 cut every live retry short
+# a figure, level or count; 512 cut every live retry short and changed 4 of 15 replayed passage
+# assignments, 768 changed 1 and regressed the live gold run, so it stays 1024 (a capped think still
+# gets the answer pass, gateway `_bounded`)
+STRUCTURED_THINK_TOKENS = 1024
 
 
 UNFIXABLE_CODES = frozenset({"quote_not_in_chunk"})  # a citation slip, not a wrong value
@@ -1445,6 +1450,42 @@ def _header_rows(text: str, quotes: list[str]) -> list[str]:
     return found
 
 
+# shortcut: English/Spanish owner and due words only, add a language's words with its templates.
+_OWNER_WORDS = re.compile(
+    r"\b(?:owner|due|deadline|responsible|assignee|date|who|when|propietario|responsable|fecha|plazo)\b",
+    re.IGNORECASE,
+)
+_SIDE_CELL_WORDS = 6  # a name, role or date cell; a statement cell is longer
+
+
+def _side_cell(field: IRField, value: Any, evidence: list[Evidence], hits: Sequence[Hit]) -> bool:
+    """A free-text slot that asks for no owner or date got only the short owner/date cells of a
+    table row that also holds a date and a longer statement cell (the action the slot wants)."""
+    if (
+        slot_type(field) != "free_text"
+        or field.expected_type != "text"
+        or not isinstance(value, str)
+    ):
+        return False
+    if _OWNER_WORDS.search(f"{field.label} {field.description}"):
+        return False
+    texts = {h.chunk_id: h.text for h in hits}
+    for e in evidence:
+        row = next(
+            (x for x in texts.get(e.chunk_id, "").splitlines() if "|" in x and e.quote in x), ""
+        )
+        cells = [c.strip() for c in row.strip().strip("|").split("|")]
+        mine = [c for c in cells if c and normalize(c) in normalize(value)]
+        if (
+            mine
+            and all(len(c.split()) <= _SIDE_CELL_WORDS for c in mine)
+            and any(len(c.split()) > _SIDE_CELL_WORDS for c in cells if c not in mine)
+            and any(_convert(c, "date") is not None for c in cells)
+        ):
+            return True
+    return False
+
+
 def _rule_note(
     field: IRField, value: Any, evidence: list[Evidence], hits: Sequence[Hit] = ()
 ) -> str | None:
@@ -1471,6 +1512,8 @@ def _rule_note(
             return f"no quote states {str(value)[:40]!r} as the count for {own[:80]!r}."
     if field.expected_type == "text" and _CELL_BREAK in str(value):
         return "the value copies several table cells; give only the one cell this slot asks for."
+    if _side_cell(field, value, evidence, hits):
+        return "the value is the owner or date cell of a row; give the cell that states the action."
     if _echoes_heading(field, value):
         return (
             "the value only repeats the slot's heading; give the description the chunks state "
@@ -1825,6 +1868,11 @@ def _rejection(
         kind = "date" if field.expected_type == "date" else "number"
         return f"{kind}_not_in_quote", (
             f"the {kind} {shown} is not written in its quotes; quote the line that states it."
+        )
+    if field.expected_type == "percent" and percent_unmarked(value, quotes):
+        return "percent_unmarked", (
+            f"{shown} is not written as a percent in its quotes; quote the figure the source "
+            "states with a percent sign, not its base or a currency amount."
         )
     if field.expected_type in TYPED_TYPES and (
         note := _row_label_note(field, hits, value, evidence)
@@ -2198,6 +2246,36 @@ def _assignment_sets(plain: list[IRField]) -> list[list[list[IRField]]]:
 _PROSE_END = re.compile(r"[.!?][\"'\u201d\u2019)\]]*$")
 
 
+# shortcut: English/Spanish ordinal markers only, add a language's words when its documents arrive.
+_ORDINAL = re.compile(
+    r"(?:first|second|third|fourth|next|then|finally|lastly|primero|segundo|tercero|finalmente)\b",
+    re.IGNORECASE,
+)
+
+
+def _ordinal_lead_in(text: str, after: str) -> bool:
+    """A short ordinal-led sentence with no figure ("First, the authorised route for X.") whose
+    next passage states one: it introduces the ask, which is the next passage."""
+    return bool(
+        _ORDINAL.match(text)
+        and len(text.split()) <= 15
+        and not re.search(r"\d", text)
+        and re.search(r"\d", after)
+    )
+
+
+def _skip_lead_ins(chosen: dict[int, list[int]], passages: list[Hit]) -> dict[int, list[int]]:
+    """Each assigned lead-in passage swapped for the passage after it (the model keeps the lead-in
+    as context for the ask, but a lead-in is never what a row quotes)."""
+
+    def skip(p: int) -> int:
+        nxt = passages[p] if p < len(passages) else None
+        lead = nxt is not None and nxt.chunk_id == passages[p - 1].chunk_id
+        return p + 1 if lead and _ordinal_lead_in(passages[p - 1].text, nxt.text) else p
+
+    return {n: list(dict.fromkeys(skip(p) for p in ps)) for n, ps in chosen.items()}
+
+
 def _passages(hits: list[Hit]) -> list[Hit]:
     """The hits split into passages (a table row line, or a sentence), each a copy of its hit
     holding only the passage text: a quote of it still verifies against the real chunk."""
@@ -2208,7 +2286,8 @@ def _passages(hits: list[Hit]) -> list[Hit]:
             for text in [line] if "|" in line else _SENTENCE.split(line):
                 text = text.strip()
                 key = normalize(text)
-                if sum(c.isalnum() for c in text) >= 20 and key not in seen:
+                lead_in = text.endswith(":")  # introduces a list or ask, states no action itself
+                if sum(c.isalnum() for c in text) >= 20 and key not in seen and not lead_in:
                     seen.add(key)
                     out.append(h.model_copy(update={"text": text}))
     return out[:_MAX_PASSAGES]
@@ -2268,6 +2347,24 @@ async def _assignment_hits(
                 seen.add(h.chunk_id)
                 hits.append(h)
     return select_context(hits) if hits else hits
+
+
+def _whole_passage_text(
+    f: IRField, r: FieldMappingResult, own: list[str], chunks: list[Hit]
+) -> bool:
+    """A partial free-text value that is one verbatim quote inside the row's own passages, and
+    breaks no slot rule (a multi-cell or owner/date value stays partial)."""
+    return (
+        r.status == "partial"
+        and r.missing_reason == "insufficient_evidence"
+        and slot_type(f) == "free_text"
+        and isinstance(r.value, str)
+        and any(
+            normalize(r.value) == normalize(e.quote) and any(normalize(e.quote) in t for t in own)
+            for e in r.evidence
+        )
+        and _rule_note(f, r.value, r.evidence, chunks) is None
+    )
 
 
 async def _assigned_rows(
@@ -2350,7 +2447,7 @@ async def _assigned_rows(
     out: dict[str, FieldMappingResult] = {}
     texts: dict[str, list[str]] = {}
     source = {h.chunk_id: h for h in found}
-    chosen = _valid_assignment(reply, len(cards), len(passages))
+    chosen = _skip_lead_ins(_valid_assignment(reply, len(cards), len(passages)), passages)
     if (
         not keyed
     ):  # numbered items: the n-th assigned row takes the n-th passage group in the source
@@ -2402,17 +2499,7 @@ async def _assigned_rows(
         own = [normalize(passages[p - 1].text) for p in ps]
         for f in cells:  # its passages are exclusive to it: a verbatim sentence of them is whole
             r = got[f.field_id]
-            if (
-                r.status == "partial"
-                and r.missing_reason == "insufficient_evidence"
-                and slot_type(f) == "free_text"
-                and isinstance(r.value, str)
-                and any(
-                    normalize(r.value) == normalize(e.quote)
-                    and any(normalize(e.quote) in t for t in own)
-                    for e in r.evidence
-                )
-            ):
+            if _whole_passage_text(f, r, own, list(source.values())):
                 got[f.field_id] = r.model_copy(
                     update={"status": "populated", "missing_reason": None, "confidence": CONF_TEXT}
                 )
@@ -2427,6 +2514,14 @@ async def _assigned_rows(
     ):  # a list or plain grid: the rest, one group
         groups |= {f.field_id: left for cells in left for f in cells}
     return out, texts
+
+
+def _quoted_in(quote: str, text: str, typed: bool) -> bool:
+    """`quote` is in `text`; a typed quote on token boundaries ("5" is not in "15", "4.2m" is
+    not in "14.2m")."""
+    if not typed:
+        return quote in text
+    return bool(re.search(rf"(?<!\w)(?<!\d[.,]){re.escape(quote)}(?!\w|[.,]\d)", text))
 
 
 def _passage_taken(
@@ -2449,9 +2544,12 @@ def _passage_taken(
                     continue
                 for e in r.evidence:
                     q = normalize(e.quote)
-                    if sum(c.isalnum() for c in q) < 20:
-                        continue  # a short quote ("On track", "High") coincides, it is no bleed
-                    if any(q in t for t in theirs) and not any(q in t for t in mine):
+                    if sum(c.isalnum() for c in q) < 20 and f.expected_type not in TYPED_TYPES:
+                        continue  # a short text quote ("On track", "High") coincides, no bleed
+                    typed = f.expected_type in TYPED_TYPES
+                    if any(_quoted_in(q, t, typed) for t in theirs) and not any(
+                        _quoted_in(q, t, typed) for t in mine
+                    ):
                         results[f.field_id] = _missing(
                             f, "evidence_failed_verification", r.checked_documents
                         )
@@ -3513,7 +3611,8 @@ async def map_fields(
     """`_map_fields` with a fresh `_ESCALATED` memo for the run."""
     token, futile = _ESCALATED.set(set()), _FUTILE.set([0])
     try:
-        return await _map_fields(ctx, fields, document_ids, retriever, llm, on_field)
+        with check_memo():
+            return await _map_fields(ctx, fields, document_ids, retriever, llm, on_field)
     finally:
         _ESCALATED.reset(token)
         _FUTILE.reset(futile)

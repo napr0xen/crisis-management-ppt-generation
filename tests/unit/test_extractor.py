@@ -486,3 +486,18 @@ async def test_the_single_field_and_records_specs_carry_fit_chars():
 def test_the_prompts_describe_the_fit_chars_hint(name):
     text = load_prompt(name)
     assert "fit_chars" in text and "never cut, join or paraphrase a quote" in text
+
+
+async def test_an_identical_check_is_answered_once_within_a_run_memo():
+    from doc_intel.mapping.extractor import check_memo
+
+    h = _hit("Wheat yielded 6.8 tonnes.")
+    ext = _ext(("6.8", (h, "Wheat yielded 6.8")))
+    llm = FakeLLM(_checks(True), _checks(True), _checks(True))
+    with check_memo():  # temperature 0: the same prompt would get the same verdict
+        a = await check_candidates(llm, _field(context="Wheat"), [h], ext, ["Barley"])
+        b = await check_candidates(llm, _field(context="Wheat"), [h], ext, ["Barley"])
+        await check_candidates(llm, _field(context="Wheat"), [h], ext, ["Oats"])  # other input
+    assert len(llm.calls) == 2 and a is ext and b is ext
+    await check_candidates(llm, _field(context="Wheat"), [h], ext, ["Barley"])  # no memo: asks
+    assert len(llm.calls) == 3

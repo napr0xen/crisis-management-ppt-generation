@@ -297,3 +297,45 @@ def test_a_sentence_whose_direction_contradicts_its_numbers_is_caught(text, wron
     from doc_intel.mapping.verifier import contradicts_direction
 
     assert contradicts_direction(text) is wrong
+
+
+def test_percent_value_from_a_currency_in_a_percent_quote_is_unmarked():
+    from doc_intel.mapping.verifier import percent_unmarked
+
+    q = ["Utilisation was 82.4% of AED 55.3m budget"]
+    assert percent_unmarked(55.3, q)
+    assert not percent_unmarked(82.4, q)
+    assert not percent_unmarked(97.5, ["on-time delivery 97.5 percent"])
+    assert not percent_unmarked(0.82, ["a ratio of 0.82 to plan"])  # no percent in quote
+
+
+def test_a_percent_slot_rejects_the_currency_base_of_the_sentence():
+    from doc_intel.mapping import engine
+    from tests.unit.test_live_fixes import _slot
+    from tests.unit.test_mapping_engine import _hit
+
+    q = "Utilisation was 82.4% of AED 55.3m budget"
+    hit = _hit(q)
+    field = _slot("util", "[Utilisation]", etype="percent")
+    ev = [engine._evidence_at(hit, q)]
+    assert engine._rejection(field, [hit], "55.3", ev)[0] == "percent_unmarked"
+    assert engine._rejection(field, [hit], "82.4%", ev) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "quote", "unmarked"),
+    [
+        (12, "up 12 % on plan, AED 5m", False),
+        (12.5, "share of 12,5% of spend", False),
+        (3, "up 3 pp on last year", False),
+        (3, "up 3 points to 45%", False),
+        (3, "3 pts better than plan", False),
+        (12, "12 percent of AED 55m", False),
+        (55, "12% of AED 55m", True),
+        (55, "Spend was AED 55m. Coverage is 82%.", False),  # the percent is another sentence
+    ],
+)
+def test_percent_unmarked_reads_marker_variants_and_scopes_to_the_sentence(value, quote, unmarked):
+    from doc_intel.mapping.verifier import percent_unmarked
+
+    assert percent_unmarked(value, [quote]) is unmarked

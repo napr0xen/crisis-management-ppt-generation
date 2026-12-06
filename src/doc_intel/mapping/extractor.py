@@ -1,8 +1,13 @@
 """Field extraction LLM call (docs/system-design.md § 7.2)."""
 
+import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
+
+from pydantic import BaseModel
 
 from doc_intel.embeddings.schemas import Hit
 from doc_intel.llm.gateway import (
@@ -406,6 +411,33 @@ async def extract_records(
 _MAX_CHECKED, _MAX_QUOTES_PER_CANDIDATE, _MAX_QUOTE, _MAX_BEFORE = 10, 3, 1000, 500
 
 
+_CHECKS: ContextVar[dict[str, BaseModel] | None] = ContextVar("checks", default=None)
+
+
+@contextmanager
+def check_memo() -> Iterator[None]:
+    """One run answers an identical check prompt once: temperature is 0, so the verdict would
+    be the same. Only the pure check calls use it (never an extraction or a retry)."""
+    token = _CHECKS.set({})
+    try:
+        yield
+    finally:
+        _CHECKS.reset(token)
+
+
+async def _verdict[M: BaseModel](
+    llm: LLMClient, messages: list[dict[str, str]], model: type[M]
+) -> M:
+    memo = _CHECKS.get()
+    key = hashlib.sha256(json.dumps(messages, ensure_ascii=False).encode()).hexdigest()
+    if memo is not None and isinstance(hit := memo.get(key), model):
+        return hit
+    verdict = await complete_json(llm, messages, model)
+    if memo is not None:
+        memo[key] = verdict
+    return verdict
+
+
 async def check_candidates(
     llm: LLMClient,
     field: IRField,
@@ -449,7 +481,7 @@ async def check_candidates(
         {"role": "system", "content": load_prompt("candidate_check")},
         {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
     ]
-    verdict = await complete_json(llm, messages, LLMCandidateCheck)
+    verdict = await _verdict(llm, messages, LLMCandidateCheck)
     if any(c.match for c in verdict.checks):
         return extraction
     return LLMExtraction(candidates=[], not_found=True, incomplete=extraction.incomplete)
@@ -476,7 +508,7 @@ async def check_rows(
             "content": json.dumps({k: v for k, v in user.items() if v}, ensure_ascii=False),
         },
     ]
-    verdict = await complete_json(llm, messages, LLMRowChecks)
+    verdict = await _verdict(llm, messages, LLMRowChecks)
     if len(verdict.checks) != len(rows):
         return [True] * len(rows)
     return [c.belongs != "other" for c in verdict.checks]
@@ -501,5 +533,5 @@ async def check_roles(
         {"role": "system", "content": load_prompt("slot_roles")},
         {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
     ]
-    verdict = await complete_json(llm, messages, LLMSlotRoles)
+    verdict = await _verdict(llm, messages, LLMSlotRoles)
     return {fields[n - 1].field_id for n in verdict.slots if 1 <= n <= len(fields)}

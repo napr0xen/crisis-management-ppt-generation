@@ -10,6 +10,7 @@ from doc_intel.mapping.engine import (
     _assignment_sets,
     _passage_taken,
     _passages,
+    _skip_lead_ins,
     _valid_assignment,
     map_fields,
 )
@@ -403,3 +404,95 @@ async def test_a_numeric_row_gets_the_table_header_and_a_text_row_does_not():
     llm = FakeLLM(_assign((1, [3]), (2, [2])), r1, this, none, this, r2, this, *[none, this] * 4)
     await map_fields(CTX, _cards(), DOCS, FakeRetriever([hit]), llm)
     assert header not in _records_prompts(llm)[0]
+
+
+def test_a_lead_in_ending_in_a_colon_is_no_passage():
+    hit = _hit(f"The Board is asked to approve the following actions:\n{P1} {P2}")
+    assert [p.text for p in _passages([hit])] == [P1, P2]
+
+
+def test_a_short_quote_of_a_typed_slot_is_never_taken_from_another_row():
+    cards = [f.model_copy(update={"expected_type": "currency"}) for f in _cards()]
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    hit = _hit("Cost is AED 4.2m")
+    out = {f.field_id: engine._missing(f, "not_found_by_llm", DOCS) for f in cards}
+    out["risk_1"] = out["risk_1"].model_copy(
+        update={"status": "populated", "evidence": [engine._evidence_at(hit, "AED 4.2m")]}
+    )
+    _passage_taken([rows], {"risk_2": ["Cost is AED 4.2m for the quarter."]}, out)
+    assert out["risk_1"].status == "missing"
+
+
+def test_passage_assign_prompt_states_the_lead_in_and_topic_rules():
+    text = load_prompt("passage_assign")
+    assert "merely introduces" in text and "different slide" in text
+
+
+def test_a_typed_quote_matches_a_passage_on_token_boundaries_only():
+    cards = [f.model_copy(update={"expected_type": "currency"}) for f in _cards()]
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    hit = _hit("4.2m cost a year")
+    for theirs, gone in (("It was 14.2m cost a year.", False), ("It was 4.2m cost a year.", True)):
+        out = {f.field_id: engine._missing(f, "not_found_by_llm", DOCS) for f in cards}
+        out["risk_1"] = out["risk_1"].model_copy(
+            update={"status": "populated", "evidence": [engine._evidence_at(hit, "4.2m cost")]}
+        )
+        _passage_taken([rows], {"risk_2": [theirs]}, out)
+        assert (out["risk_1"].status == "missing") is gone
+
+
+def test_an_assigned_ordinal_lead_in_is_swapped_for_the_ask_after_it():
+    lead = "First, the authorised route for traction inverter control cards."
+    ask = "The paper should be clear that AED 6.8m is the ceiling of a two-year framework."
+    other = _hit("Second, the depot plant replacement. The request is a maximum of AED 3.2m.")
+    ps = _passages([_hit(f"{lead} {ask}"), other])
+    assert [p.text[:6] for p in ps] == ["First,", "The pa", "Second", "The re"]
+    assert _skip_lead_ins({1: [1], 2: [3, 4], 3: [2]}, ps) == {1: [2], 2: [4], 3: [2]}
+    short = _passages([_hit(f"{lead} The route is agreed by the whole board.")])
+    assert _skip_lead_ins({1: [1]}, short) == {1: [1]}  # the next passage states no figure
+    figure = _passages([_hit(f"First, approve AED 6.8m for the framework this year. {ask}")])
+    assert _skip_lead_ins({1: [1]}, figure) == {1: [1]}  # it states a figure itself
+
+
+def test_a_text_slot_rejects_the_owner_cell_of_a_row_that_states_the_action():
+    from tests.unit.test_tiered_verification import _slot
+
+    row = (
+        "| Confirm cover policy and secure the OEM slot for the card family "
+        "| Samir D'Souza, Fleet Engineering | 20 Nov 2026 |"
+    )
+    hit = _hit(row)
+    owner = "Samir D'Souza, Fleet Engineering"
+    ev = [engine._evidence_at(hit, f"{owner} | 20 Nov 2026")]
+    action = _slot("Mitigation action 1")
+    assert engine._rejection(action, [hit], owner, ev)[0] == "slot_rule"
+    due = _slot("Owner and due date", description="Who owns the action and when it is due.")
+    assert engine._rejection(due, [hit], owner, ev) is None
+    statement = "Confirm cover policy and secure the OEM slot for the card family"
+    first = [engine._evidence_at(hit, statement)]
+    assert engine._rejection(action, [hit], statement, first) is None
+
+
+def test_a_multi_cell_or_owner_value_is_never_promoted_to_populated():
+    from tests.unit.test_tiered_verification import _slot
+
+    row = (
+        "| Confirm cover policy and secure the OEM slot "
+        "| Samir D'Souza, Fleet Engineering | 20 Nov 2026 |"
+    )
+    hit = _hit(row)
+    action = _slot("Mitigation action 1")
+
+    def whole(value):
+        r = engine._missing(action, "insufficient_evidence", DOCS).model_copy(
+            update={
+                "status": "partial",
+                "value": value,
+                "evidence": [engine._evidence_at(hit, value)],
+            }
+        )
+        return engine._whole_passage_text(action, r, [engine.normalize(row)], [hit])
+
+    assert not whole("Samir D'Souza, Fleet Engineering | 20 Nov 2026")
+    assert not whole("Samir D'Souza, Fleet Engineering")
+    assert whole("Confirm cover policy and secure the OEM slot")
