@@ -27,7 +27,7 @@ Rules for code under `src/doc_intel/`. Module responsibilities: [system-design.m
   - never edit `uv.lock` by hand;
   - never `pip install`.
 - Lint/format: `uv run ruff check .` and `uv run ruff format .`. Ruff rule sets: `E,F,I,B,UP,S,ASYNC,RUF`, line length 100.
-- Run the API: `uv run uvicorn doc_intel.main:app --host 127.0.0.1 --port 8000 --no-access-log`.
+- Run the API: `uv run uvicorn doc_intel.main:app --host 127.0.0.1 --port 8000 --no-access-log --timeout-graceful-shutdown 5`.
 - Infra: `docker compose up -d` (Open WebUI, Postgres, Qdrant). Ollama runs natively (`ollama serve`).
 - Dependencies: don't add a package for something a few lines or the stdlib can do. Every new dependency is mentioned in the PR description.
 

@@ -219,3 +219,46 @@ async def test_retry_waits_and_stop_cuts_the_wait_short(sm, user_a, monkeypatch)
     assert (row.status, row.attempts) == ("queued", 1)
     stop.set()
     await asyncio.wait_for(task, timeout=2)
+
+
+async def test_stopping_cancels_the_running_job_and_requeues_it_with_its_attempt(sm, user_a):
+    # jobs run 15 minutes: a shutdown must not wait for one, nor count against its retries
+    job = await enqueue(sm, user_a)
+    started = asyncio.Event()
+
+    async def handler(_job, _ctx):
+        started.set()
+        await asyncio.sleep(3600)
+
+    stop = await start_worker(sm, {"ingest_document": handler})
+    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.wait_for(stop(), 5)
+
+    row = await load(sm, job.id)
+    assert (row.status, row.attempts, row.locked_at) == ("queued", 0, None)
+
+
+async def test_stopping_after_the_handler_returned_still_records_the_result(
+    sm, user_a, monkeypatch
+):
+    # only the handler is cancelled: the state change after it always finishes
+    job = await enqueue(sm, user_a)
+    saving = asyncio.Event()
+    update_job = repo.update_job
+
+    async def slow_update(*args, **kwargs):
+        if kwargs.get("status") == "succeeded":
+            saving.set()
+            await asyncio.sleep(0.2)
+        return await update_job(*args, **kwargs)
+
+    async def handler(_job, _ctx):
+        return {"ok": 1}
+
+    monkeypatch.setattr(repo, "update_job", slow_update)
+    stop = await start_worker(sm, {"ingest_document": handler})
+    await asyncio.wait_for(saving.wait(), 5)
+    await asyncio.wait_for(stop(), 5)
+
+    row = await load(sm, job.id)
+    assert (row.status, row.result) == ("succeeded", {"ok": 1})

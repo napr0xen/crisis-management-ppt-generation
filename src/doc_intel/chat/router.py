@@ -86,6 +86,8 @@ async def route(llm: LLMClient, messages: list[ChatMessage], documents: list[Doc
     return Intent(intent="map_template", format=fmt)
 
 
+TEMPLATE_QUESTION = "Which template should I fill?"  # `render_candidates` asks it
+
 # shortcut: EN/ES words that may surround a pick; another language is asked once more, add words
 _PICK_WORDS = frozenset(
     "use fill the this that template file number option one please usa usar rellena la el "
@@ -120,7 +122,10 @@ def _confirmed(
         return False
     if doc_format(doc) == "pptx":
         return True
-    # A request that merely mentions a Word or Excel file ("fill the template using x.docx") names
-    # its source: only a message that is the pick itself counts.
+    # A request that merely mentions a Word or Excel file ("use this file x.docx") names its
+    # source as often as the template: only the pick itself, in reply to our question, counts.
+    asked = next((m.content for m in reversed(messages) if m.role == "assistant"), "")
+    if TEMPLATE_QUESTION not in asked:
+        return False
     rest = re.sub(number, " ", last.replace(name, " "))
     return set(re.findall(r"\w+", rest)) <= _PICK_WORDS

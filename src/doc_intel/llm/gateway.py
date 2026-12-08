@@ -6,9 +6,10 @@ Ollama is called on `/api/chat`, not its OpenAI-compatible `/v1`: `/v1` ignores 
 and runs at 4096 tokens, which would silently cut the start (the instructions) of a Q&A prompt.
 """
 
+import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 import httpx
@@ -110,6 +111,29 @@ class LLMClient(Protocol):
         ...
 
 
+# a model server restarting or dropping a connection; without this one hiccup re-ran a whole job
+RETRY_DELAYS = (2.0, 8.0)
+
+
+def _transient(exc: BaseException | None) -> bool:
+    """A failure worth sending again. Never a timeout: the same wait would follow."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    return isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.TimeoutException)
+
+
+async def _retrying[T](call: Callable[[], Awaitable[T]]) -> T:
+    for delay in RETRY_DELAYS:
+        try:
+            return await call()
+        except LLMError as exc:
+            if not _transient(exc.__cause__):
+                raise
+            log.warning("llm_retry", error_type=type(exc.__cause__).__name__)
+            await asyncio.sleep(delay)
+    return await call()
+
+
 async def _post(
     http: httpx.AsyncClient,
     url: str,
@@ -118,13 +142,16 @@ async def _post(
     pick: Callable[[Any], str],
     headers: dict[str, str] | None = None,
 ) -> str:
-    try:
-        response = await http.post(url, json=body, headers=headers, timeout=timeout_s)
-        response.raise_for_status()
-        return pick(response.json())
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-        # Type only: the request carried document text, the headers an API key.
-        raise LLMError(f"LLM request failed ({type(exc).__name__}).") from exc
+    async def send() -> str:
+        try:
+            response = await http.post(url, json=body, headers=headers, timeout=timeout_s)
+            response.raise_for_status()
+            return pick(response.json())
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            # Type only: the request carried document text, the headers an API key.
+            raise LLMError(f"LLM request failed ({type(exc).__name__}).") from exc
+
+    return await _retrying(send)
 
 
 class OllamaClient:
@@ -262,7 +289,7 @@ class OpenAICompatClient:
         body["stream"] = True
         if self._template_kwargs:  # mlx_lm 0.32.2 ignores it, servers that support it honour it
             body["thinking_budget"] = budget
-        partial, answer, tokens, over = await self._stream(body, budget)
+        partial, answer, tokens, over = await _retrying(lambda: self._stream(body, budget))
         if not over:
             return answer, tokens, False
         # mlx_lm cannot continue an assistant turn: one non-thinking pass, never the bounded path

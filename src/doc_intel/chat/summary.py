@@ -6,7 +6,7 @@ from typing import Any
 
 from doc_intel.chat.edits import EditOp
 from doc_intel.chat.qa import Answer
-from doc_intel.chat.router import TEMPLATE_FORMATS, doc_format
+from doc_intel.chat.router import TEMPLATE_FORMATS, TEMPLATE_QUESTION, doc_format
 from doc_intel.db.models import Document, LibraryTemplate
 from doc_intel.mapping.schemas import Evidence, FieldMappingResult, Value
 from doc_intel.templates.schemas import TemplateIR
@@ -184,7 +184,7 @@ def render_candidates(documents: list[Document], library: Sequence[LibraryTempla
         return "I found no template. Please attach a PPTX, DOCX or XLSX template to fill."
     lines = [f"{i}. {md(d.filename)}" for i, d in enumerate(templates, 1)]
     return (
-        "Which template should I fill?\n\n"
+        f"{TEMPLATE_QUESTION}\n\n"
         + "\n".join(lines)
         + "\n\nReply with the number or the filename of the template to fill."
         + (

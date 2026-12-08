@@ -683,3 +683,15 @@ def test_chat_rejects_more_than_50_messages(client, user_a, monkeypatch):
     assert r.status_code == 422
     r = client.post("/v1/pipe/chat", json={"messages": msgs[:50]}, headers=pipe_headers(user_a))
     assert r.status_code == 200
+
+
+def test_a_job_stuck_in_the_queue_says_it_is_waiting():
+    # one worker: behind a 30-minute job, "Parsing a.pdf" looked like a hang
+    describe = pipe._ingest_text("a.pdf")
+    queued, running = Job(status="queued", progress={}), Job(status="running", progress={})
+    assert pipe._status_text(queued, 0, describe) == "Parsing a.pdf"
+    waiting = pipe._status_text(queued, pipe.QUEUED_POLLS, describe)
+    assert waiting == "Waiting for another job to finish"
+    assert pipe._status_text(running, pipe.QUEUED_POLLS, describe) == "Parsing a.pdf"
+    retrying = Job(status="queued", progress={}, attempts=1)  # the worker idles before a retry
+    assert pipe._status_text(retrying, pipe.QUEUED_POLLS, describe) == "Parsing a.pdf"

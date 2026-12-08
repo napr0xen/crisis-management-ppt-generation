@@ -44,6 +44,7 @@ log = structlog.get_logger()
 router = APIRouter(prefix="/pipe")
 
 POLL_INTERVAL_S = 1.0
+QUEUED_POLLS = 3  # a job still queued after this many polls is behind another one
 QUESTION_CHARS = 2000
 
 SseEvent = Literal["status", "delta", "error", "done"]
@@ -144,14 +145,15 @@ async def _watch(
     finished (or missing) job in `box`. Holds no DB session across the sleep."""
     # shortcut: no server-side wait cap; a stuck or disabled worker (JOB_CONCURRENCY=0) holds the
     # stream until the client disconnects or TIMEOUT_S, add a cap if that happens.
-    last = None
+    last, polls = None, 0
     while True:
         async with request.app.state.sessionmaker.begin() as session:
             job = await load(session)
         if job is None or job.status in ("succeeded", "failed"):
             box[:] = [job]
             return
-        text = describe(job)
+        text = _status_text(job, polls, describe)
+        polls += 1
         if text != last:
             last = text
             yield sse("status", {"description": text, "done": False})
@@ -162,6 +164,13 @@ async def _watch(
         if await request.is_disconnected():
             raise _Disconnected
         await asyncio.sleep(POLL_INTERVAL_S)
+
+
+def _status_text(job: Job, polls: int, describe: Callable[[Job], str]) -> str:
+    # attempts > 0: queued again for a retry, not behind another job
+    if job.status == "queued" and not job.attempts and polls >= QUEUED_POLLS:
+        return "Waiting for another job to finish"
+    return describe(job)
 
 
 def _ingest_text(name: str) -> Callable[[Job], str]:

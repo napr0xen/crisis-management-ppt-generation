@@ -31,6 +31,16 @@ def _msgs(*texts: str) -> list[ChatMessage]:
     return [ChatMessage(role="user", content=t) for t in texts]
 
 
+def _answering(text: str) -> list[ChatMessage]:
+    """`text` sent in reply to our "which template?" question."""
+    question = "Which template should I fill?\n\n1. report.docx\n\nReply with the number."
+    return [
+        *_msgs("fill the template"),
+        ChatMessage(role="assistant", content=question),
+        *_msgs(text),
+    ]
+
+
 async def test_single_call_and_prompt_shape() -> None:
     pdf, pptx = _doc("a.pdf", "pdf"), _doc("deck.pptx", "pptx", "template")
     llm = FakeLLM(_reply("qa"))
@@ -134,7 +144,8 @@ async def test_unconfirmed_pick_among_several_template_formats_is_not_returned()
 
 async def test_filename_in_last_user_message_confirms_case_insensitively() -> None:
     a, b = _doc("a.pptx", "pptx"), _doc("Report.docx", "docx")
-    result = await _pick(["fill the template", "use REPORT.docx"], [a, b], b)
+    llm = FakeLLM(_reply("map_template", template=b.id))
+    result = await route(llm, _answering("use REPORT.docx"), [a, b])
     assert result.template_document_id == b.id
 
 
@@ -146,7 +157,8 @@ async def test_filename_in_an_earlier_message_does_not_confirm() -> None:
 
 async def test_list_number_confirms_the_nth_template_format_document() -> None:
     pdf, a, b = _doc("n.pdf", "pdf"), _doc("a.pptx", "pptx"), _doc("b.docx", "docx")
-    result = await _pick(["2"], [pdf, a, b], b)  # the pdf is not counted
+    llm = FakeLLM(_reply("map_template", template=b.id))
+    result = await route(llm, _answering("2"), [pdf, a, b])  # the pdf is not counted
     assert result.template_document_id == b.id
     assert (await _pick(["1"], [pdf, a, b], b)).template_document_id is None  # names #2, said #1
     assert (await _pick(["file 12"], [pdf, a, b], b)).template_document_id is None
@@ -221,7 +233,7 @@ async def test_a_lone_word_or_excel_file_is_never_taken_as_the_template_unasked(
 async def test_a_lone_word_file_the_user_then_picks_is_confirmed(reply) -> None:
     doc = _doc("report.docx", "docx")
     llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
-    assert (await route(llm, _msgs(reply), [doc])).template_document_id == doc.id
+    assert (await route(llm, _answering(reply), [doc])).template_document_id == doc.id
 
 
 @pytest.mark.parametrize(
@@ -257,4 +269,15 @@ async def test_naming_a_word_source_in_a_request_does_not_pick_it_as_the_templat
 async def test_a_message_that_is_only_the_pick_confirms_a_word_template(message) -> None:
     doc = _doc("quarterly_report.docx", "docx")
     llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
-    assert (await route(llm, _msgs(message), [doc])).template_document_id == doc.id
+    assert (await route(llm, _answering(message), [doc])).template_document_id == doc.id
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["use this file quarterly_report.docx", "quarterly_report.docx", "fill the template: 1"],
+)
+async def test_without_our_question_a_word_file_is_never_picked(message) -> None:
+    # "use this file x.docx" means the data as often as the template
+    doc = _doc("quarterly_report.docx", "docx")
+    llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
+    assert (await route(llm, _msgs(message), [doc])).template_document_id is None

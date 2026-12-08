@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from structlog.testing import capture_logs
 
 from doc_intel.core.config import Settings, get_settings
+from doc_intel.llm import gateway
 from doc_intel.llm.gateway import (
     REPLY_TOKENS,
     RETRY_ECHO_CHARS,
@@ -25,6 +26,11 @@ from tests.fakes import FakeLLM
 
 MESSAGES = [{"role": "user", "content": "secret document text"}]
 SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}}
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr(gateway, "RETRY_DELAYS", (0, 0))
 
 
 class Out(BaseModel):
@@ -582,3 +588,37 @@ def test_think_escalation_budget_is_clamped(raw, clamped):
 def test_think_escalation_defaults():
     s = Settings(_env_file=None)
     assert (s.think_escalation_max_tokens, s.think_escalation_score_threshold) == (2048, 0.65)
+
+
+def _flaky(*outcomes):
+    """A server giving each outcome in turn: an exception, a status code, or a reply."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        outcome = outcomes[min(len(seen), len(outcomes) - 1)]
+        seen.append(request)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, int):
+            return httpx.Response(outcome)
+        return httpx.Response(200, json={"message": {"content": outcome}})
+
+    return seen, httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize(
+    "first", [httpx.ConnectError("down"), httpx.RemoteProtocolError("cut"), 503]
+)
+async def test_a_brief_server_failure_is_retried(first):
+    # one dropped connection at minute 14 re-ran a whole mapping job
+    seen, http = _flaky(first, "ok")
+    assert await _ollama(http).complete(MESSAGES) == "ok"
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("outcome", [httpx.ReadTimeout("slow"), httpx.ConnectTimeout("far"), 400])
+async def test_a_timeout_or_a_bad_request_is_not_retried(outcome):
+    seen, http = _flaky(outcome)
+    with pytest.raises(LLMError):
+        await _ollama(http).complete(MESSAGES)
+    assert len(seen) == 1

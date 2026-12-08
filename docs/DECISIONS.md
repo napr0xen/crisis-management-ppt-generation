@@ -168,6 +168,9 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 - One asyncio worker runs inside the FastAPI process (started in the lifespan hook). It claims work with `SELECT … FOR UPDATE SKIP LOCKED` and runs with `JOB_CONCURRENCY=1`, because the 24 GB RAM budget can't hold two Docling or LLM runs at once.
 - CPU/GPU-bound steps run in `asyncio.to_thread`.
 - On startup, **every** `running` job goes back to `queued`, or to `failed` once `attempts` reaches `MAX_JOB_ATTEMPTS = 3`. The only worker lives in this process, so at startup nothing can still be running.
+- On shutdown the running job is cancelled and re-queued with its attempt count unchanged (Phase 39: jobs run 15 minutes, and shutdown waited for them). Start the API with `--timeout-graceful-shutdown 5`, else an open chat stream holds the server until its job ends; measured exit with a stream open: 5.9 s.
+- A second worker for uploads was considered (Phase 39: a small upload waits behind a 30-minute job) and rejected: with the model loaded the machine's swap was 22 of 23.5 GB. The chat says it is waiting instead.
+- A transport error or 5xx from the model server is retried twice (2 s, 8 s) inside the call, never a timeout, so one hiccup no longer re-runs a whole job. A restart or crash still re-runs it from the start (no per-field checkpoints).
 - Handlers are idempotent, because a retry can find partial output from the crashed attempt:
   - Qdrant upserts use deterministic point ids;
   - `parsed/` is overwritable;

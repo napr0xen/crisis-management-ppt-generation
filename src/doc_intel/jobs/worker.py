@@ -108,7 +108,9 @@ async def run_one(
 ) -> bool:
     """Claim and run one job. Returns False when the queue is empty.
 
-    With `stop` (the worker loop), a failed attempt waits before its retry; `stop` cuts it short.
+    With `stop` (the worker loop), a failed attempt waits before its retry; `stop` cuts it short,
+    and cancels a handler still running. Only the handler: the state changes around it always
+    finish.
     """
     job = await claim_next_job(sessionmaker)
     if job is None:
@@ -117,7 +119,22 @@ async def run_one(
     bound = log.bind(job_id=str(job.id), kind=job.kind, attempt=job.attempts)
     bound.info("job_started")
     try:
-        result = await handlers[job.kind](job, ctx)
+        work = asyncio.ensure_future(handlers[job.kind](job, ctx))
+        if stop is not None:
+            stopping = asyncio.ensure_future(stop.wait())
+            await asyncio.wait({work, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            stopping.cancel()
+            if not work.done():
+                work.cancel()
+                await asyncio.wait({work})
+        if work.cancelled():
+            # shutdown: hand the job back with its attempt, the next startup claims it again
+            async with sessionmaker.begin() as session:
+                await repo.update_job(
+                    session, ctx, job.id, status="queued", attempts=job.attempts - 1, locked_at=None
+                )
+            return True
+        result = await work
     except Exception as exc:
         # Only the type: exception text may carry document content.
         bound.error("job_attempt_failed", error_type=type(exc).__name__)
@@ -188,7 +205,7 @@ async def start_worker(
     task = asyncio.create_task(run_loop(sessionmaker, handlers, stop, on_failed))
 
     async def stop_worker() -> None:
-        # shortcut: waits for the running job to finish, cancel it instead if shutdowns get slow.
+        # jobs run for many minutes: `run_one` cancels the running one and re-queues it
         stop.set()
         await task
 
