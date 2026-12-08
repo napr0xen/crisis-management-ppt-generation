@@ -874,3 +874,25 @@ Cause: the user's accuracy-then-speed request on the three test documents (Harbo
     | stored quotes not in the chunk text | 0 | 0 | 0 | 0 |
 
   - **Open (Phase 1 not clean):** run-to-run variance on the HarbourLink cover slide, the supplier scorecard period (stale `Q2 2026` label quoted without a marker word), the Slide 3 `Value 1/3` and the supply-continuity risk text (the model prefers the diagnostics paragraph over the inverter-cover one); off-topic Slide 4 insights (supplier sentences on the spend slide); finance `period_with_highest_inflow/outflow` (a computed daily maximum mapped extractively), `account_name` (bank name), `opening_balance_3` (a brought-forward balance); finance category breakdown `partial` by design (one whole-cell group label); upcoming-award prose rows `partial` (Phase 37 prose fallback cap).
+
+---
+
+## Phase 40: Speed optimization (measured, no speed-up adopted)
+
+Cause: the user's request to shorten the end-to-end run on the three test documents without losing Phase 39 accuracy.
+
+- **Entry:** Phase 39 closed (`645a078`).
+- **Done:** stage profile; two candidate speed-ups run on the live benchmark and rejected (ADR-024); browser tests for the waiting state, the template picker and uncaught page errors (`frontend/e2e/generate.spec.ts`).
+- **Status:** **No speed-up. The speed goal is not met, and the Phase 39 scores do not reproduce, also after a model-server restart** (ADR-024). Awaiting the user's decision.
+  - **Gate:** ruff check and format clean; `alembic check`: no new upgrade operations; `pytest tests/unit tests/integration tests/security`: 2973 passed; bench 23/25 fields, populated-but-wrong 0, fabricated 0; Playwright 7 passed.
+  - **Live runs** (correct / wrong / missing / avoidable partial, `score39.py ... strict`; 0 fabricated citations and 0 conflicts in every run):
+
+    | | `_v1` (Phase 39 close) | `_y1` same code, old server | `_z1` same code, restarted server | `_x1` both candidates, old server |
+    |---|---|---|---|---|
+    | HarbourLink | 66/2/6/1 | 61/10/3/2 | 64/4/5/2 | 56/13/5/2 |
+    | procurement | 76/0/0/0 | 75/0/0/1 | 75/0/0/1 | 76/0/0/0 |
+    | finance (plus 2 partial by design) | 98/1/1/0 | 97/1/2/0 | 98/0/2/0 | 94/2/2/1 |
+    | LLM calls | 249 | 234 | 249 | 252 |
+    | mapping seconds | 3425 | 3274 | 3588 | 4515 |
+
+  - **Browser (Chrome, throwaway backend):** upload, template pick, progress and finished deck worked, no console errors. Open: at a 574 px wide window the message box collapses and Send is clipped.

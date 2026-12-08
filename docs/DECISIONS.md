@@ -450,3 +450,29 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 **Consequences.**
 - With the cache on, output is repeatable only for the same request history: the same run order reproduced 297 of 297 slots four times. A different history can change near-tie answers, including a wrong one: in one run `statement_start_date` took the page header's issue date with a verbatim quote (also seen in two earlier logs).
 - Benchmarks must say their cache mode and run order.
+
+---
+
+## ADR-024 — Phase 40 speed work: no code change adopted
+
+**Status:** Accepted (Phase 40). Extends ADR-021 and ADR-022.
+
+**Context.** Goal: shorten the three-document run without losing Phase 39 accuracy, on the same model server (no new model, runtime, worker or server flags). Control run `_y1` (code `645a078`), seconds: LLM 3262; parse and chunk 16.1; query embedding 11.0; Qdrant search 3.9; chunk embedding 2.1; render 0.7. The model is about 99% of the run.
+
+**Measured and rejected.**
+
+| Lever | Gain expected | Result |
+|---|---|---|
+| Ban newline tokens (`logit_bias`) on non-thinking JSON calls: 23% of reply tokens are indentation | about 9% | Replies ran away to the 8192-token cap; the run took 75 min against 55 min for the control, with HarbourLink and finance scores below the control. Parsed content also differed in 2 of 6 paired replays. |
+| `derive_bind` prompt with the tables before the slot (prefix reuse) | about 1.5% | Cached prompt tokens 29% to 59%, but 14 s of 3425 saved (inside the 4% noise) and one derived slot changed. Tested in the same run as the newline ban, which cannot alter these single-line replies. |
+| Larger `mlx_lm` prompt cache | about 99 s (3%) | Not tried: needs a server restart; inside noise. |
+| Concurrent requests (continuous batching) | unknown | Not tried: `mlx_lm.server` batches only without `--kv-bits`, which means a restart and more KV memory on a machine with swap nearly full. |
+| Skip escalation retries | up to 11% | Not tried: across saved runs they change the status in 11% (`missing_column`) to 41% (`high_score_miss`) of cases. |
+
+**Decision.** No change to `src/`. Keep the browser coverage added in this phase.
+
+**Finding: the baseline is not reproducible today.** The unmodified code no longer scores the Phase 39 closing numbers (see roadmap Phase 40). Inputs and template fields are identical. A request replayed with an emptied cache now gets a different reply than the same request did in the flushed run `_u1` (7 of 16 identical), and today's replies repeat among themselves, in the same long-running server process. No cause was identified. Whether this phase's own experimental requests (`logit_bias`, reordered prompts) left the server in a different state is not established. After a restart (same `mlx`, `mlx-lm`, tokenizer and weights; `transformers` 5.24.1 to 5.27.0) 9 of the 16 replies matched `_u1`, and run `_z1` scored between `_v1` and `_y1`: the same code has given 2, 10 and 4 wrong HarbourLink values.
+
+**Consequences.**
+- Compare a candidate only with a control run made the same day.
+- One run is not a baseline: a "no new wrong slot" gate needs a same-day control, and a difference of a few slots on HarbourLink is within what unchanged code produces.

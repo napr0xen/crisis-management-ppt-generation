@@ -645,6 +645,10 @@ Iterations 4+ (qwen3 14B only; measurements in ADR-020):
 - **Retrieval**: the opening unit pins the first 3 chunks (`Retriever.opening`, `n=3`); mapping prompts name chunks `c<index>` / `d<k>c<index>` (`chunk_refs`, `find_hit`; a UUID is still accepted); hits are sorted by (-score, document order, `chunk_index`) before truncation; `field_query` drops template shape names from `section_path` (`_query_path`). The reranker stays off (ADR-020).
 - **Caption figures**: a card caption holding a percent, decimal or currency amount is `caption_figure`.
 
+### 7.12 Where a mapping run spends its time (Phase 40)
+
+Three documents, 297 slots, `mlx_lm.server`: about 3300 s, of which LLM calls about 99%; parsing, embedding, Qdrant search and rendering together about 35 s. Calls are sequential by design (ADR-024).
+
 ## 8. Surgical writers (Stage 4)
 
 Common rules:
