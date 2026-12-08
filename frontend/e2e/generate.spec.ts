@@ -430,6 +430,23 @@ test("a chosen template that fails to upload sends no chat", async ({ page }) =>
   await expect(page.getByLabel("Template", { exact: true })).toHaveValue("att:status_template.pptx");
 });
 
+test("a failed template upload does not overwrite what was typed meanwhile", async ({ page }) => {
+  let fail!: () => void;
+  const held = new Promise<void>((ok) => (fail = ok));
+  await page.route("**/v1/pipe/files", async (route) => {
+    await held;
+    await route.fulfill({ status: 422, json: { error: { message: "bad deck" } } });
+  });
+  await seed(page, { messages: [] });
+  await attach(page, "status_template.pptx");
+  await page.getByLabel("Template", { exact: true }).selectOption("att:status_template.pptx");
+  await ask(page);
+  await page.getByRole("textbox").fill("newer draft");
+  fail();
+  await expect(page.getByText(/Could not upload/)).toBeVisible();
+  await expect(page.getByRole("textbox")).toHaveValue("newer draft");
+});
+
 // the API as it looks after a reload: the chat's project and its artifacts, newest first
 async function fakeProject(page: Page, artifacts: () => object[]) {
   const calls = { projects: 0 };

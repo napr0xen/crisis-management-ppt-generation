@@ -229,9 +229,10 @@ export default function ChatView({ session, update }: Props) {
           const note = `Could not upload ${f.name}: ${(e as Error).message}`;
           // without the chosen template the router could silently fill a different one
           if (chosen === `att:${f.name}`) {
-            setText(text);
-            setFiles(attached);
-            setTemplate(chosen);
+            // into empty boxes only: something newer may have been typed during the upload
+            setText((now) => now || text);
+            setFiles((now) => (now.length ? now : attached));
+            setTemplate((now) => now || chosen);
             throw new Error([...notes, note].join("\n"));
           }
           notes.push(note);
