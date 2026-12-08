@@ -138,3 +138,49 @@ async def test_llm_failure_propagates():
     llm = FakeLLM("not json", "still not json")
     with pytest.raises(LLMError):
         await answer(CTX, "q", None, FakeRetriever([OUTAGE]), llm)
+
+
+TABLE = _hit(
+    "| KPI | Target | Actual |\n| --- | --- | --- |\n"
+    "| Cost savings | 2.5m | 2.8m |\n| Spend under contract | 85.0% | 81.7% |"
+)
+ROW = "| Spend under contract | 85.0% | 81.7% |"
+HEADER = "| KPI | Target | Actual |\n| --- | --- | --- |\n"
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        "[T2-R02] " + ROW,  # the row label the prompt shows
+        HEADER + "[T2-R02] " + ROW,  # header glued onto a later row (seen live)
+        HEADER + ROW,
+    ],
+)
+async def test_a_table_row_quoted_with_its_label_or_header_is_cited_by_its_own_text(quoted):
+    llm = FakeLLM(_reply("Actual 81.7%, target 85.0% [1].", (1, TABLE, quoted)))
+    out = await answer(CTX, "Spend under contract?", None, FakeRetriever([TABLE]), llm)
+    assert out.found
+    assert [c.quote for c in out.citations] == [ROW]
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        HEADER + "| Spend under contract | 99.0% | 99.0% |",  # a real header vouches for nothing
+        HEADER + "| Cost savings | 2.5m | 2.8m |\n| Invented | 1 | 2 |",
+    ],
+)
+async def test_a_table_quote_whose_rows_are_not_in_the_source_is_not_cited(quoted):
+    llm = FakeLLM(_reply("99% [1].", (1, TABLE, quoted)))
+    out = await answer(CTX, "Spend under contract?", None, FakeRetriever([TABLE]), llm)
+    assert (out.found, out.citations) == (False, [])
+
+
+@pytest.mark.parametrize("join", ["\n", " "])
+async def test_a_labelled_multi_row_quote_is_not_rescued(join):
+    # the whole table quoted: nothing pins the claim to a row (live: RFx 4 answered as 1)
+    head = HEADER if join == "\n" else ""
+    quoted = head + "[T2-R01] | Cost savings | 2.5m | 2.8m |" + join + "[T2-R02] " + ROW
+    llm = FakeLLM(_reply("Cost savings were 85.0% [1].", (1, TABLE, quoted)))
+    out = await answer(CTX, "Cost savings?", None, FakeRetriever([TABLE]), llm)
+    assert (out.found, out.citations) == (False, [])

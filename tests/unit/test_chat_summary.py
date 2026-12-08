@@ -1,6 +1,8 @@
 import re
 import uuid
 
+import pytest
+
 from doc_intel.chat.qa import Answer, Citation
 from doc_intel.chat.summary import HELP_TEXT, render_answer, render_candidates, render_summary
 from doc_intel.db.models import Document
@@ -221,7 +223,7 @@ def test_citation_filename_and_quote_are_escaped() -> None:
     out = render_answer(Answer(answer_markdown="Ans [1]", citations=[cit], found=True))
     _no_live_markup(out)
     assert "![x](https://evil" not in out
-    assert "\\!\\[x\\]\\(https:\\/\\/evil/p.png\\)" in out
+    assert "\\!\\[x](https:\\/\\/evil/p.png)" in out
     assert "Ans [1]" in out and "[1] a" in out
 
 
@@ -248,7 +250,7 @@ def test_summary_values_labels_and_filenames_are_escaped() -> None:
 
 def test_candidate_list_filenames_are_escaped() -> None:
     out = render_candidates([_doc("a![x](https://evil/p.png).pptx", "pptx")])
-    assert "![x](" not in out and "1. a\\!\\[x\\]" in out
+    assert "![x](" not in out and "1. a\\!\\[x]" in out
 
 
 def test_answer_markdown_strips_images_and_links_keeps_markers() -> None:
@@ -260,9 +262,9 @@ def test_answer_markdown_strips_images_and_links_keeps_markers() -> None:
 
 
 def _live_brackets(out: str) -> list[str]:
-    """Unescaped `[`/`]` other than plain `[n]` markers: anything that could form a link."""
+    """Unescaped `[` other than a plain `[n]` marker: only `[` can open a link or image."""
     plain = re.sub(r"(?<!\\)\[\d+\](?![(\[:])", "", out)
-    return re.findall(r"(?<!\\)[\[\]]", plain)
+    return re.findall(r"(?<!\\)\[", plain)
 
 
 def test_answer_reference_style_image_and_definition_are_inert() -> None:
@@ -311,7 +313,7 @@ def test_render_library_escapes_name_and_description() -> None:
 
     evil = "![x](http://evil/p.png)"
     out = render_library([LibraryTemplate(name=evil, format="pptx", description=evil)])
-    assert evil not in out and "\\!\\[x\\]\\(http:\\/\\/evil/p.png\\)" in out
+    assert evil not in out and "\\!\\[x](http:\\/\\/evil/p.png)" in out
 
 
 def test_help_text_mentions_the_library() -> None:
@@ -362,3 +364,27 @@ def test_summary_marks_fields_summarised_from_quotes() -> None:
     assert "Label syn" in out and "Label plain" not in out
     plain = render_summary({"plain": results["plain"]}, summary, _ir("plain"), None)
     assert "Summarised" not in plain
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Cost savings (YTD)", "Upcoming awards (next 90 days)", "report (v2) [draft].pdf"],
+)
+def test_escaped_text_never_forms_a_maths_pair_and_never_opens_a_link(text):
+    # Open WebUI renders \( ... \) and \[ ... \] as maths: "(YTD)" showed as an italic formula
+    from doc_intel.chat.summary import md
+    from tests.unit.test_openwebui_pipe import _load
+
+    for out in (md(text), _load()._md(text)):
+        assert "\\(" not in out and "\\)" not in out and "\\]" not in out
+        assert re.search(r"(?<!\\)\[", out) is None  # every "[" stays escaped: no link, no image
+
+
+def test_a_bracket_in_an_answer_forms_no_maths_pair_and_markers_survive():
+    # Open WebUI reads \[ ... \] as maths: "marked [DRAFT]" showed as a formula
+    from doc_intel.chat.summary import _answer_md
+
+    out = _answer_md("The file is marked [DRAFT] today [1]. See [a](http://evil/x) [2](y)")
+    assert "\\]" not in out and "marked \\[DRAFT] today [1]." in out
+    assert re.search(r"(?<!\\)\[(?!\d+\])", out) is None  # only plain markers stay unescaped
+    assert "](" not in out

@@ -46,19 +46,20 @@ def md(text: str) -> str:
     like `![x](https://evil/p.png)` would otherwise fire an image request."""
     # one line, `~` escaped: no fence (an Open WebUI html artifact) can open; `:\/\/` breaks
     # bare-URL autolinks
-    text = re.sub(r"([\\`*_\[\]()!<>#|~])", r"\\\1", " ".join(text.split()))
+    # only "[" is escaped of the brackets: Open WebUI reads \( \) and \[ \] pairs as maths
+    text = re.sub(r"([\\`*_\[!<>#|~])", r"\\\1", " ".join(text.split()))
     return text.replace("://", r":\/\/")
 
 
 # backticks and `~` too: a fence would make the escapes literal and its HTML live
-_ANSWER_META = re.compile(r"([\\\[\]<>`~])")
+_ANSWER_META = re.compile(r"([\\\[<>`~])")  # not "]": Open WebUI reads \[ \] as maths
 # a plain [n] marker, never one that would open an inline link, a reference link or a definition
-_MARKER = re.compile(r"\\\[(\d+)\\\](?![(:]|\\\[)")
+_MARKER = re.compile(r"\\\[(\d+)\](?![(:]|\\\[)")
 
 
 def _answer_md(text: str) -> str:
     """LLM answer: keeps emphasis, lists and tables, but no link, image, reference definition or
-    raw HTML can form: every bracket and backslash is escaped, then only [n] markers restored."""
+    raw HTML can form: every "[" and backslash is escaped, then only [n] markers restored."""
     # cosmetic: drop inline images and keep inline link text; the escaping below is the guard
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)

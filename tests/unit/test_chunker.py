@@ -433,3 +433,25 @@ def test_split_joined_table_chunks_cite_the_page_of_their_first_row():
     pages = {int(r.cells["k"][3:]): c.page_number for c in chunks for r in c.rows[:1]}
     assert pages == {i: [3, 3, 3, 4, 4, 5][i - 1] for i in pages}
     assert {c.page_number for c in chunks} != {3}
+
+
+@pytest.mark.parametrize(
+    "source, ext", [(sources.docx, "docx"), (sources.text_pdf, "pdf"), (sources.xlsx, "xlsx")]
+)
+def test_parse_and_chunk_is_repeatable(source, ext):
+    # the same bytes give the same chunks, ids and order: run-to-run variation is the model's
+    from doc_intel.ingestion.pipeline import parse_and_chunk
+
+    data = source()
+    first, second = [
+        parse_and_chunk(
+            data,
+            ext,
+            document_id=DOC_ID,
+            filename=f"f.{ext}",
+            max_tokens=100,
+            tokenizer_model="Qwen/Qwen3-Embedding-0.6B",
+        )[1]
+        for _ in range(2)
+    ]
+    assert first and [c.model_dump() for c in first] == [c.model_dump() for c in second]

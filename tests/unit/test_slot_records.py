@@ -5,8 +5,10 @@ import json
 import pytest
 from structlog.testing import capture_logs
 
+from doc_intel.core.config import get_settings
 from doc_intel.llm.gateway import LLMError
 from doc_intel.llm.prompts import load_prompt
+from doc_intel.mapping import engine
 from doc_intel.mapping.engine import CONF_SYNTH, map_fields, row_groups, shared_facts
 from doc_intel.mapping.schemas import LLMRecords
 from doc_intel.templates.schemas import Constraints
@@ -922,3 +924,86 @@ async def test_a_dropped_record_cell_logs_its_reason_code_without_text():
     assert codes["c1_1"] == ["cell_not_in_quote"]
     assert codes["c2_1"] == ["cell_repeated"]
     assert all("9,999" not in str(e) for e in logs)
+
+
+async def test_a_record_text_cell_of_several_table_cells_is_missing_not_populated():
+    # a risk row's action slot got its owner and due-date cells ("A | B"): the single-slot rule
+    # notes (several cells; owner/date cell of a row) apply to a record's cells too
+    rows = [
+        (
+            f"| Supply continuity {m} | Confirm cover policy {m} and secure the production slot "
+            f"for card family {m}; bring the call-off wording to Legal. "
+            f"| Owner {m}, Fleet Engineering | {m} Nov 2026 |"
+        )
+        for m in (1, 2, 3)
+    ]
+    hit = _hit("\n".join(rows))
+    fields = _tiles([("Risk title", "text"), ("Mitigation action", "text")])
+    cells = [
+        [f"Supply continuity {m}", f"Owner {m}, Fleet Engineering | {m} Nov 2026"]
+        for m in (1, 2, 3)
+    ]
+    reply = _records_reply([(m, cells[m - 1], [(hit, rows[m - 1])]) for m in (1, 2, 3)])
+    results = await map_fields(CTX, fields, DOCS, FakeRetriever([hit]), FakeLLM(reply))
+    for m in (1, 2, 3):
+        r = results[f"c{m}_1"]
+        assert r.status == "missing" and r.value is None
+        assert results[f"c{m}_0"].value == f"Supply continuity {m}"  # a short cell stays
+
+
+_ACTION = "Confirm the cover policy and secure the production slot for the card family."
+_ROW = f"| {_ACTION} | Owner One, Fleet Engineering | 20 Nov 2026 |"
+_JOINED = "Owner One, Fleet Engineering | 20 Nov 2026"
+
+
+@pytest.fixture
+def escalation(monkeypatch):
+    monkeypatch.setenv("THINK_ON_ESCALATION", "true")
+    get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+async def _card(*replies_cells):
+    hit = _hit(_ROW)
+    row = _tiles([("Risk description", "text"), ("Mitigation action", "text")])[:2]
+    replies = [_records_reply([(1, cells, [(hit, _ROW)])]) for cells in replies_cells]
+    return await engine.map_group(CTX, [row], DOCS, FakeRetriever([hit]), FakeLLM(*replies))
+
+
+async def test_a_retry_that_moves_a_value_into_the_rejected_cell_is_kept(escalation):
+    # first pass: the action sentence in the description, owner|due in the action; the retry
+    # moves the sentence to the action. Same number of cells, but the retry is the correction
+    out = await _card([_ACTION, _JOINED], ["", _ACTION])
+    desc, action = out["c1_0"], out["c1_1"]
+    assert action.value == _ACTION and action.status != "missing"
+    assert desc.status == "missing" and desc.value is None
+    assert action.evidence[0].quote in _ROW
+
+
+async def test_a_retry_with_a_different_value_and_no_more_cells_keeps_the_first_pass(escalation):
+    out = await _card([_ACTION, _JOINED], ["", "Owner One, Fleet Engineering"])
+    desc, action = out["c1_0"], out["c1_1"]
+    assert desc.value == _ACTION and action.status == "missing"
+
+
+def test_a_value_repeated_elsewhere_is_not_a_move():
+    # the same short value filling a rejected cell of another row (or still held by its own
+    # source cell) corrects nothing: the first pass, with its other cells, must stay
+    fields = _tiles([("Rating", "text"), ("Mitigation action", "text")])[:4]
+    group = [fields[:2], fields[2:]]
+
+    def res(*values):
+        return {
+            f.field_id: engine._missing(f, "evidence_failed_verification", DOCS).model_copy(
+                update={"value": v}
+            )
+            for f, v in zip(fields, values, strict=True)
+        }
+
+    first = res("High", "Act now.", None, None)
+    assert not engine._value_moved(group, first, res("High", None, "High", None))  # other row
+    assert not engine._value_moved(group, first, res("High", "High", None, None))  # still held
+    first = res("Act now.", None, None, None)
+    assert engine._value_moved(group, first, res(None, "Act now.", None, None))

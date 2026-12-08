@@ -14,3 +14,5 @@ frontend/dist/
 templates/*.pptx
 templates/*.docx
 templates/*.xlsx
+frontend/e2e/.tmp/
+frontend/test-results/

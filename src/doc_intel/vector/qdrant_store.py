@@ -165,7 +165,15 @@ class QdrantStore:
             self._collection,
             prefetch=[
                 m.Prefetch(query=query.dense, using="dense", filter=flt, limit=PREFETCH_LIMIT),
-                m.Prefetch(query=sparse, using="sparse", filter=flt, limit=PREFETCH_LIMIT),
+                # IDF over what is searched, not the collection: other tenants' documents (and
+                # unselected ones) never re-rank these (ADR-011)
+                m.Prefetch(
+                    query=sparse,
+                    using="sparse",
+                    filter=flt,
+                    limit=PREFETCH_LIMIT,
+                    params=m.SearchParams(idf=m.IdfCorpusParams(corpus=flt)),
+                ),
             ],
             query=m.FusionQuery(fusion=m.Fusion.RRF),
             limit=limit,

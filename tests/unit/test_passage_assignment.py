@@ -496,3 +496,135 @@ def test_a_multi_cell_or_owner_value_is_never_promoted_to_populated():
     assert not whole("Samir D'Souza, Fleet Engineering | 20 Nov 2026")
     assert not whole("Samir D'Souza, Fleet Engineering")
     assert whole("Confirm cover policy and secure the OEM slot")
+
+
+def test_passage_taken_checks_the_value_when_the_quote_spans_several_passages():
+    # the old path quotes one paragraph for a whole row: it lies inside no single passage, but a
+    # cell value that is another row's passage (and none of its own) still shows the borrowing
+    cards = _cards()
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    hit = _hit(f"{P1} {P2} {P3} {P4}")
+    wide = engine._evidence_at(hit, f"{P1} {P2} {P3} {P4}")
+    out = {
+        f.field_id: engine._missing(f, "not_found_by_llm", DOCS).model_copy(
+            update={"status": "populated", "value": v, "missing_reason": None, "evidence": [wide]}
+        )
+        for f, v in zip(cards, (P1, P3, P3, P4), strict=True)
+    }
+    _passage_taken([rows], {"risk_1": [P1, P2], "risk_2": [P3, P4]}, out)
+    assert out["fix_1"].status == "missing"  # row 2's sentence in row 1's action slot
+    assert out["fix_1"].missing_reason == "evidence_failed_verification"
+    assert out["risk_1"].status == "populated"  # its own passage
+    assert out["risk_2"].status == "populated"  # row 2 keeps its own sentence
+
+
+def test_passage_taken_demotes_a_value_that_swallows_another_rows_passage():
+    # the full-retrieval fallback may return a whole paragraph holding another row's sentences
+    cards = _cards()
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    values = (f"{P3} {P4}", f"{P2} {P3}", P3, P4)  # all theirs / own and theirs / own / own
+    out = {
+        f.field_id: engine._missing(f, "not_found_by_llm", DOCS).model_copy(
+            update={"status": "populated", "value": v, "missing_reason": None}
+        )
+        for f, v in zip(cards, values, strict=True)
+    }
+    _passage_taken([rows], {"risk_1": [P1, P2], "risk_2": [P3, P4]}, out)
+    assert out["risk_1"].status == "missing"
+    assert out["fix_1"].status == "populated"  # holds its own passage too: not decided here
+    assert out["risk_2"].status == "populated" and out["fix_2"].status == "populated"
+
+
+async def test_a_figure_cards_candidates_all_state_a_number():
+    # a KPI card's row was given a definition sentence with no figure; its slot then took another
+    # measure's amount from full retrieval. A figure card never needs a digitless passage
+    cards = [
+        _slot(
+            f"{key}_{n}",
+            f"[{token}]",
+            unit="pptx:s3",
+            label=token,
+            card=f"1.{n}",
+            context=context,
+        )
+        for n, name in ((1, "Total spend"), (2, "Cycle time"))
+        for key, token, context in (("value", f"Value {n}", name), ("caption", name, None))
+    ]
+    hit = _hit(
+        "The clock starts when the approver signs the request. Total spend was AED 12.4m for it. "
+        "Average cycle time is 9 working days this year."
+    )
+    llm = FakeLLM(_assign(), *[_records_reply([], not_found=True)] * 6)
+    await map_fields(CTX, cards, DOCS, FakeRetriever([hit]), llm)
+    spec = json.loads(llm.calls[0][0][1]["content"])
+    texts = [p["text"] for p in spec["passages"]]
+    assert len(texts) == 2 and all(any(c.isdigit() for c in t) for t in texts)
+
+
+def test_a_bullet_item_is_one_passage():
+    # split by sentence, a bullet's second sentence competed as an item of its own and took the
+    # row of the next bullet
+    hit = _hit(
+        "- Contract coverage has risen to 91%. The remaining gap is tail spend in two teams.\n"
+        "• Two suppliers are below the delivery target. Recovery plans were issued.\n"
+        "Plain prose is still split here. Each sentence is its own passage."
+    )
+    assert [p.text for p in _passages([hit])] == [
+        "- Contract coverage has risen to 91%. The remaining gap is tail spend in two teams.",
+        "• Two suppliers are below the delivery target. Recovery plans were issued.",
+        "Plain prose is still split here.",
+        "Each sentence is its own passage.",
+    ]
+
+
+def test_only_a_figure_slot_with_a_caption_makes_a_figure_card():
+    def card(value_token, caption):
+        return [
+            _slot("a", f"[{value_token}]", label=value_token, context=caption),
+            _slot("b", f"[{caption}]", label=caption),
+        ]
+
+    assert engine._figure_card(card("Value 1", "Total spend"))
+    assert not engine._figure_card(card("Risk 1", "Owner"))  # a text card keeps every passage
+
+
+def test_a_list_item_without_a_full_stop_and_a_numbered_line_are_split_as_before():
+    hit = _hit(
+        "- The supplier missed the delivery target. Next review of the plan is due in\n"
+        "2026. The board approved the revised sourcing plan for the year."
+    )
+    assert [p.text for p in _passages([hit])] == [
+        "- The supplier missed the delivery target.",
+        "Next review of the plan is due in",
+        "The board approved the revised sourcing plan for the year.",
+    ]
+
+
+def test_passage_taken_sees_one_sentence_of_another_rows_list_item():
+    cards = _cards()
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    item = f"- {P3} {P4}"
+    out = {
+        f.field_id: engine._missing(f, "not_found_by_llm", DOCS).model_copy(
+            update={"status": "populated", "value": v, "missing_reason": None}
+        )
+        for f, v in zip(cards, (f"{P1} {P3}", P2, f"{P3} {P4}", P4), strict=True)
+    }
+    _passage_taken([rows], {"risk_1": [P2], "risk_2": [item]}, out)
+    assert out["risk_1"].status == "missing"  # holds a sentence of row 2's item
+    assert out["risk_2"].status == "populated" and out["fix_2"].status == "populated"
+
+
+def test_a_short_sentence_of_another_rows_item_demotes_nothing():
+    # "Done." in a neighbour's bullet is no borrowed passage of a value that ends the same way
+    cards = _cards()
+    rows = [[cards[0], cards[1]], [cards[2], cards[3]]]
+    own = f"{P1} The first phase is done."
+    out = {
+        f.field_id: engine._missing(f, "not_found_by_llm", DOCS).model_copy(
+            update={"status": "populated", "value": v, "missing_reason": None}
+        )
+        for f, v in zip(cards, (own, P2, P3, P4), strict=True)
+    }
+    _passage_taken([rows], {"risk_1": [P2], "risk_2": [f"- {P3} Done."]}, out)
+    assert out["risk_1"].status == "populated"

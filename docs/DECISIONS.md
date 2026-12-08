@@ -194,7 +194,7 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
   - batches of 32, `dimensions = EMBEDDING_DIMENSIONS` (1024), `options.num_ctx = 1024`;
   - only queries get Qwen3's retrieval instruction (`Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: `); chunks are embedded as raw text;
   - `dimensions` is Matryoshka truncation, so switching to `qwen3-embedding:4b` in `.env` keeps 1024-dim vectors. Any model change still needs a re-ingest: vectors from different models are not comparable.
-- **Sparse:** hashed-token BM25 (`embeddings/sparse.py`, no ML model). Documents carry the BM25 term-frequency part (`k1 = 1.2`, `b = 0.75`, fixed average length 256 tokens); queries carry weight 1 per distinct term. The collection's `sparse` vector uses `modifier = IDF`, so Qdrant computes IDF from the indexed corpus.
+- **Sparse:** hashed-token BM25 (`embeddings/sparse.py`, no ML model). Documents carry the BM25 term-frequency part (`k1 = 1.2`, `b = 0.75`, fixed average length 256 tokens); queries carry weight 1 per distinct term. The collection's `sparse` vector uses `modifier = IDF`, so Qdrant computes IDF from the indexed corpus. Phase 39: the IDF corpus is the search's own filter (tenant, plus the selected documents), set per query (`SearchParams.idf`, Qdrant 1.20); over the whole collection, other tenants' uploads re-ranked a tenant's chunks (25 of 208 HarbourLink queries returned a different top 8 just from indexing order).
 - Qdrant, RRF fusion, tenant filters and the `doc_chunks` layout are unchanged from ADR-004. `ensure_collection` refuses a collection created with another dense size or without IDF (the fix: delete the collection, then delete and upload each document again, because re-uploading an indexed file is deduplicated). `hybrid_search` runs the same check, so search never ranks against old vectors. At startup the refusal stops the app with that message, instead of being logged as "Qdrant unavailable".
 - **Chunk sizing** uses the Qwen3 tokenizer from Hugging Face (`CHUNK_TOKENIZER = Qwen/Qwen3-Embedding-0.6B`, tokenizer files only).
 - **Reranker:** `BAAI/bge-reranker-v2-m3` stays optional and off by default, now on plain `transformers` (`RERANKER_DEVICE`). FlagEmbedding is removed.
@@ -402,3 +402,48 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 - Prefill is dominated by the chunk context, not the instructions, so the lever is fewer calls, not smaller prompts.
 - Pros of the memo: no accuracy effect (same prompt, same answer), small gain. Cons: gain only where prompts repeat; run-scoped, so no cross-run saving.
 - Re-measure speed ideas with a control run (live variance is +-5 populated on finance).
+
+## ADR-022 — Corrective retries, borrowed-passage guard, and the row check left as is (Phase 39)
+
+**Status:** Accepted (Phase 39).
+
+**Context.** A risk card's action slot took owner and due-date cells; the thinking retry moved the right sentence there but was discarded for filling no more cells, and the full-retrieval fallback then borrowed another card's sentence. A second case: the row check drops a table row whose status cell reuses a sibling heading's word.
+
+**Decision.**
+- Keep a retry that moves a value of a row into that row's rejected cell (`_value_moved`); reject text values that borrow another row's passage. Rejected: always preferring the retry (drops good cells), merging both passes (one sentence in two slots).
+- The row check is unchanged. Measured on a 20-case battery on the live model: the original prompt is wrong on 5; four added wordings never kept the live row (2 to 6 wrong); sending no sibling headings keeps it but passes 5 rows that must be dropped (mostly tables split by status). None is accepted.
+
+**Consequences.**
+- One card action is recovered; HarbourLink upcoming-award row 3 stays `missing`.
+- Replays and benchmarks need an otherwise idle model server: overlapping requests changed verdicts.
+- Candidate passages follow the source's own units: a figure card's candidates state a digit (a KPI row had taken a definition sentence, then another measure's amount from the fallback), and a bullet is one passage (its second sentence had taken the next item's row). Rejected for the risk cards after replay: dropping heading lines (one card lost its correct action) and two per-slot prompt wordings (no gain over the current prompt).
+- A caption line is never the answer of a content slot: seen twice in four runs as a `populated` wrong value; a forced-reply check showed the retry recovers the real sentences.
+- Speed: no change. The model is about 99% of runtime; no two LLM requests of a run are identical; `mlx_lm.server` reuses prompt prefixes but consecutive calls never share a chunk list (reordering prompts would save about 1% and change every answer); every thinking-retry reason rescues 14-35% of the time over 43 logs; overlapping requests change outputs, so no parallel calls.
+- Follow-up, all rejected after measurement (no code change):
+  - DOCX bold paragraphs as headings (the HarbourLink source has no heading styles, so 17 of 18 chunks carry the title). Chunks became section-aligned, but with at most 8 retrieved chunks the context per call fell 18% (3546 to 2901 tokens) and the gold score went from 66 correct / 2 wrong to 53 / 10. The gold passages of the open failures were mostly retrieved already, so headings had little to repair.
+  - Row check with single-count tiles removed from the sibling headings: keeps every valid row of a 27-case battery but passes 3 invalid rows (today 1). Naming those headings as counts worked with one wording only, and near-synonyms lost the target row: not a generalisable rule.
+  - Marking a text card's cell `populated` on its own quote: in saved runs the `partial` it replaces held a wrong value 48 times (HarbourLink) and 11 times (finance).
+- Second round (the three documents reproduced run `_n3` on all 297 slots twice, 248 calls, 3483-3634 s, so about 4% of runtime is noise):
+  - Filling a missing count tile by aligning the sibling tiles to a source list: rejected. The sibling-agreement check passes by elimination, so an unrelated line in the empty position was taken; the candidate check rejects the correct rewordings too.
+  - Speed: no request repeats on any document (nothing to cache); writing replies is about 80% of fast-call time; parallel requests are slower (68 s sequential, 77 s with 2, 88 s with 4) and change replies; a compact-JSON instruction is 39% faster on synthesis only because it writes a third fewer items, which the gold score does not measure: rejected. A plain sequential repeat changed 2 of 8 replies, so removing or reordering calls needs a full gold run.
+  - Kept: the borrowing check ignores bullet sentences under 20 characters (a neighbour's "Done." demoted a correct value).
+
+
+---
+
+## ADR-023 — Where output variation comes from, and what we fix (Phase 39)
+
+**Status:** Accepted (Phase 39).
+
+**Context.** The same documents sometimes mapped to different text. Two causes were isolated, each with the other held constant.
+
+1. **Retrieval depended on the whole collection.** BM25 IDF was computed over every tenant's points. With the model made deterministic, running the three documents in the opposite order changed 60 of 297 slots (HarbourLink 63 correct / 2 wrong when indexed first, 55 / 6 when indexed last).
+2. **`mlx_lm.server` reuses prompt prefixes.** Over 31 captured requests: an empty cache and an exact repeat gave identical replies (0 differ); after another request that shared part of the prefix, 4 differed. Decoding is greedy, so the difference is in the numbers: the shared prefix's KV state comes from another prefill split. Sampling, seeds, concurrency (calls are sequential) and parsing/chunking are not involved.
+
+**Decision.**
+- Compute IDF over the search filter (ADR-011). It fixes cause 1 in the product; scoped IDF was no slower on 50,000 points.
+- Do not turn the server's prompt cache off by default. With it flushed before every call, both document orders agreed on all 297 slots, but HarbourLink fell from 66 to 63 correct and a run took about 10% longer. An operator who needs identical output starts the server with `--prompt-cache-size 0` (the flag itself was checked to store nothing; the runs emulated it by flushing).
+
+**Consequences.**
+- With the cache on, output is repeatable only for the same request history: the same run order reproduced 297 of 297 slots four times. A different history can change near-tie answers, including a wrong one: in one run `statement_start_date` took the page header's issue date with a verbatim quote (also seen in two earlier logs).
+- Benchmarks must say their cache mode and run order.

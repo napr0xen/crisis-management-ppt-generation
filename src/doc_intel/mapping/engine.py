@@ -1486,6 +1486,14 @@ def _side_cell(field: IRField, value: Any, evidence: list[Evidence], hits: Seque
     return False
 
 
+# shortcut: English/Spanish words only, add words per language when a source needs them.
+_CAPTION_LINE = re.compile(
+    r"(?i)(?:table|figure|fig\.|chart|exhibit|tabla|figura)\s+\d+\s*[.:\u2013\u2014-]"
+    r"\s*[^\n]{3,90}(?<![.!?])"
+)
+_NAMING_LABEL = re.compile(r"(?i)\b(?:title|caption|heading|name|table|figure|chart)\b")
+
+
 def _rule_note(
     field: IRField, value: Any, evidence: list[Evidence], hits: Sequence[Hit] = ()
 ) -> str | None:
@@ -1510,6 +1518,13 @@ def _rule_note(
             return f"{str(value)[:40]!r} is not a whole count with no unit or magnitude."
         if not any(_names(own, quotes) for quotes in plain):
             return f"no quote states {str(value)[:40]!r} as the count for {own[:80]!r}."
+    if (
+        field.expected_type == "text"
+        and evidence
+        and all(_CAPTION_LINE.fullmatch(e.quote.strip()) for e in evidence)
+        and not _NAMING_LABEL.search(field.label)
+    ):
+        return "the value is a table or figure caption; give the text that states the answer."
     if field.expected_type == "text" and _CELL_BREAK in str(value):
         return "the value copies several table cells; give only the one cell this slot asks for."
     if _side_cell(field, value, evidence, hits):
@@ -2277,13 +2292,18 @@ def _skip_lead_ins(chosen: dict[int, list[int]], passages: list[Hit]) -> dict[in
 
 
 def _passages(hits: list[Hit]) -> list[Hit]:
-    """The hits split into passages (a table row line, or a sentence), each a copy of its hit
-    holding only the passage text: a quote of it still verifies against the real chunk."""
+    """The hits split into passages (a table row line, a list item, or a sentence), each a copy
+    of its hit holding only that text: a quote of it still verifies against the real chunk."""
     out: list[Hit] = []
     seen: set[str] = set()
     for h in hits:
         for line in h.text.splitlines():
-            for text in [line] if "|" in line else _SENTENCE.split(line):
+            # a table row stays whole, and so does a finished bullet (one item, however many
+            # sentences); a numbered line may be a wrapped year, so it is split
+            bare = line.strip()
+            bullet = bool(_BULLET.match(bare)) and not bare[:1].isdigit()
+            whole = "|" in line or (bullet and bool(_PROSE_END.search(bare)))
+            for text in [line] if whole else _SENTENCE.split(line):
                 text = text.strip()
                 key = normalize(text)
                 lead_in = text.endswith(":")  # introduces a list or ask, states no action itself
@@ -2367,6 +2387,23 @@ def _whole_passage_text(
     )
 
 
+# shortcut: English slot words, add a language's words when its templates need them.
+_FIGURE_TOKEN = re.compile(r"(?i)(?:value|figure|metric|number|amount)\b")
+
+
+def _figure_card(row: list[IRField]) -> bool:
+    """A tile of a figure and its caption: a figure slot (`[Value 1]`, or a numbered slot of a
+    numeric type) whose context is the placeholder of another slot of the row."""
+    named = {
+        f.context
+        for f in row
+        if f.context
+        and _SLOT.match(_token(f))
+        and (f.expected_type in _NUMERIC or _FIGURE_TOKEN.match(_token(f)))
+    }
+    return any(_token(f) in named for f in row)
+
+
 async def _assigned_rows(
     ctx: TenantContext,
     rows: list[list[IRField]],
@@ -2397,6 +2434,9 @@ async def _assigned_rows(
     passages = _passages(found)
     if all(len(c) == 1 and slot_type(c[0]) == "free_text" for c in cards):
         passages = [p for p in passages if "|" not in p.text and _PROSE_END.search(p.text)]
+    if all(_figure_card(c) for c in cards):
+        # shortcut: a figure written in words ("eleven days") is left to the fallback retrieval
+        passages = [p for p in passages if any(ch.isdigit() for ch in p.text)]
     if not passages:
         return {}, {}
     others = list(
@@ -2524,6 +2564,17 @@ def _quoted_in(quote: str, text: str, typed: bool) -> bool:
     return bool(re.search(rf"(?<!\w)(?<!\d[.,]){re.escape(quote)}(?!\w|[.,]\d)", text))
 
 
+def _item_parts(passage: str) -> list[str]:
+    """A passage for the borrowing check: a bullet also counts sentence by sentence, without
+    its marker. A sentence too short to be a passage of its own ("Done.") is left out: it sits
+    inside unrelated values."""
+    if not _BULLET.match(passage):
+        return [normalize(passage)]
+    item = _BULLET.sub("", passage)
+    sentences = (t for t in _SENTENCE.split(item) if sum(c.isalnum() for c in t) >= 20)
+    return list(dict.fromkeys(normalize(t) for t in (item, *sentences)))
+
+
 def _passage_taken(
     sets: list[list[list[IRField]]],
     assigned: dict[str, list[str]],
@@ -2534,22 +2585,34 @@ def _passage_taken(
     for rows in sets:
         key = [row[0].field_id for row in rows]
         for i, row in enumerate(rows):
-            mine = [normalize(t) for t in assigned.get(key[i], ())]
+            mine = [s for t in assigned.get(key[i], ()) for s in _item_parts(t)]
             theirs = [
-                normalize(t) for j, k in enumerate(key) if j != i for t in assigned.get(k, ())
+                s
+                for j, k in enumerate(key)
+                if j != i
+                for t in assigned.get(k, ())
+                for s in _item_parts(t)
             ]
             for f in row:
                 r = results.get(f.field_id)
                 if r is None or r.provenance != "rag":
                     continue
-                for e in r.evidence:
-                    q = normalize(e.quote)
+                # a record's quote can span a whole paragraph (inside no passage): its text
+                # value is checked too, also for swallowing another row's passage
+                # shortcut: a long phrase two rows truly share is demoted when only the other
+                # row's passages hold it, upgrade if a run shows one
+                texts = [(e.quote, False) for e in r.evidence]
+                if f.expected_type == "text" and isinstance(r.value, str):
+                    texts.append((r.value, True))
+                for text, is_value in texts:
+                    q = normalize(text)
                     if sum(c.isalnum() for c in q) < 20 and f.expected_type not in TYPED_TYPES:
                         continue  # a short text quote ("On track", "High") coincides, no bleed
                     typed = f.expected_type in TYPED_TYPES
-                    if any(_quoted_in(q, t, typed) for t in theirs) and not any(
-                        _quoted_in(q, t, typed) for t in mine
-                    ):
+                    taken = any(_quoted_in(q, t, typed) for t in theirs) or (
+                        is_value and any(t in q for t in theirs) and not any(t in q for t in mine)
+                    )
+                    if taken and not any(_quoted_in(q, t, typed) for t in mine):
                         results[f.field_id] = _missing(
                             f, "evidence_failed_verification", r.checked_documents
                         )
@@ -2715,6 +2778,27 @@ def _group_status(results: list[FieldMappingResult]) -> str:
     return statuses.pop() if len(statuses) == 1 else "partial"
 
 
+def _value_moved(
+    group: list[list[IRField]],
+    first: dict[str, FieldMappingResult],
+    after: dict[str, FieldMappingResult],
+) -> bool:
+    """The retry took a value out of one cell of a row and put it into a cell of that row the
+    first pass rejected: it corrected which slot that value belongs to."""
+
+    def held(results: dict[str, FieldMappingResult], f: IRField) -> str | None:
+        value = results[f.field_id].value
+        return None if value is None else normalize(str(value))
+
+    return any(
+        first[to.field_id].missing_reason == "evidence_failed_verification"
+        and (value := held(after, to)) is not None
+        and any(held(first, f) == value != held(after, f) for f in row if f is not to)
+        for row in group
+        for to in row
+    )
+
+
 async def _escalated_group(
     llm: LLMClient,
     group: list[list[IRField]],
@@ -2725,8 +2809,9 @@ async def _escalated_group(
     notes: list[str],
 ) -> dict[str, FieldMappingResult]:
     """`_escalated` for a table, chart or record group: one more pass, thinking on, kept whole
-    only if it fills more cells than the first, so a miss or an LLM error keeps the first. The
-    first pass's rejection `notes` go to that pass."""
+    only if it fills more cells than the first, or as many while moving a value into a cell the
+    first pass rejected, so a miss or an LLM error keeps the first. The first pass's rejection
+    `notes` go to that pass."""
     s = get_settings()
     reason = _group_reason(group, first, hits) or (_AMOUNT_CODE if notes else None)
     if not s.think_on_escalation or reason is None:
@@ -2744,7 +2829,8 @@ async def _escalated_group(
         after = await _group_pass(llm, group, hits, docs, other_headings, budget, notes)
     except LLMError as exc:  # best effort, as for one slot
         error = type(exc).__name__
-    more = sum(map(sum, _filled_grid(group, after))) > sum(map(sum, _filled_grid(group, first)))
+    filled, before = (sum(map(sum, _filled_grid(group, r))) for r in (after, first))
+    more = filled > before or (filled == before and _value_moved(group, first, after))
     kept = after if more else first  # the whole group: rows never mix the two passes
     _log_escalation(
         fields[0].field_id,
@@ -3037,6 +3123,12 @@ def _record_results(
                 _log_rejected(
                     field.field_id, ["cell_not_in_quote" if value is None else "cell_shifted"]
                 )
+            elif types[i][j] == "text" and _CELL_BREAK in str(value[0]):
+                # a text cell is one table cell: "owner | due" is two (the action slot's slip)
+                results[field.field_id] = _missing(field, "evidence_failed_verification", docs)
+                _log_rejected(field.field_id, ["slot_rule"])
+                if rejected is not None:
+                    rejected.append("the value copies several table cells; give only one cell.")
             elif any(
                 normalize(str(v)) == normalize(str(value[0]))
                 or (field.card and _same_figure(v, value[0]))
@@ -3776,8 +3868,10 @@ async def _map_fields(
     await _retry_roles(ctx, ungrouped, fields, rejected, document_ids, retriever, llm, results)
     _sibling_values(fields, results)  # a recovery pass may have refilled the loser
     _passage_taken(sets, passages_of, results)
+    _borrowed_figures(fields, results)
     _keyed_rows(fields, results)
     computed_statuses(fields, results)
+    _target_as_figure(fields, results)
     template_agenda(fields, results)
     template_captions(fields, results)
     return {f.field_id: results[f.field_id] for f in fields}
@@ -3897,6 +3991,95 @@ def _off_column(k: int, n: int, result: FieldMappingResult) -> bool:
             if len(nums) == n and want in nums and nums[k] != want:
                 return True
     return False
+
+
+def _borrowed_figures(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """A figure taken from another item's line: a card of a slide or a cell of a table column
+    whose quoted line never names its own item but does name the item of a sibling slot showing
+    the same figure is `missing`. `partial` is not enough, its value is still written into the
+    document (a cycle-time row showed the savings amounts). Record grids are left alone: their
+    context is a column word ("Amount"), not an item."""
+    # shortcut: items are matched by 5-letter word stems and only against a sibling with the same
+    # figure; a figure borrowed from an item the template lacks passes, check that if seen live.
+    groups: dict[tuple[object, str], list[tuple[IRField, str, Any, list[set[str]]]]] = defaultdict(
+        list
+    )
+    for f in fields:
+        r, cell = results[f.field_id], _CELL.match(f.anchor_id)
+        parts = (f.context or "").split(" / ")
+        item = parts[-2] if cell and len(parts) > 1 else "" if cell else parts[-1]
+        text = str(r.value)
+        if r.status not in ("populated", "partial") or r.provenance != "rag":
+            continue
+        if not item or not (cell or f.card):
+            continue
+        if len(text.split()) > 3 or not any(c.isdigit() for c in text):
+            continue  # a figure, not a sentence that happens to hold one
+        lines = [
+            _stems(line)
+            for e in r.evidence
+            for line in e.quote.splitlines()
+            if _supports(f.expected_type, text, line)
+        ]
+        if (figure := canonical_value(r.value, f.expected_type)) is None:
+            continue  # several numbers: no one figure to compare
+        place = f"{cell[1]}:c{cell[3]}" if cell else ""
+        groups[(_unit(f), place)].append((f, item, figure, lines))
+    for slots in groups.values():
+        named = [  # (figure, item name stems) a slot's own line states
+            (figure, _stems(item))
+            for _, item, figure, lines in slots
+            if any(_stems(item) & line for line in lines)
+        ]
+        for f, item, figure, lines in slots:
+            own = _stems(item)
+            if not own or any(own & line for line in lines):
+                continue
+            if any(n == figure and any(stems & line for line in lines) for n, stems in named):
+                docs = results[f.field_id].checked_documents
+                results[f.field_id] = _missing(f, "evidence_failed_verification", docs)
+                log.info("borrowed_figure", slot_id=f.field_id)
+
+
+def _target_as_figure(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:
+    """A headline card showing a table row's target figure, quoted from the line that also states
+    that row's actual, is `missing` unless the card asks for the target: the deck's own status key
+    says which of the two numbers is which."""
+    pairs = []
+    for f in fields:
+        if f.status_rule is not None:
+            t, a = results.get(f.status_rule.target), results.get(f.status_rule.actual)
+            if t and a and t.value is not None and a.value is not None and t.value != a.value:
+                lines = {normalize(e.quote) for e in t.evidence} & {
+                    normalize(e.quote) for e in a.evidence
+                }
+                pairs.append((str(t.value), str(a.value), lines))
+    for f in fields:
+        r = results[f.field_id]
+        if not f.card or r.provenance != "rag" or r.status not in ("populated", "partial"):
+            continue
+        if _stems(f"{f.context} {f.label}") & _TARGET_STEMS or len(str(r.value).split()) > 3:
+            continue
+        quoted = {normalize(e.quote) for e in r.evidence}
+        if any(
+            quoted & lines
+            and _supports("number", target, str(r.value))
+            and not _supports("number", actual, str(r.value))
+            for target, actual, lines in pairs
+        ):
+            results[f.field_id] = _missing(f, "evidence_failed_verification", r.checked_documents)
+            log.info("target_as_figure", slot_id=f.field_id)
+
+
+# shortcut: EN/ES filler and target words; add a language's words when its decks need them
+_FILLER = frozenset("the and for per off total por del los las con una que".split())
+_TARGET_STEMS = frozenset("targe budge plan plann goal objec meta objet presu".split())
+
+
+def _stems(text: str) -> set[str]:
+    """Words of three letters or more bar filler, cut to five: "Savings" meets "saving"."""
+    words = _WORDS.findall(text.casefold())
+    return {w[:5] for w in words if len(w) > 2 and w.isalpha() and w not in _FILLER}
 
 
 def _keyed_rows(fields: list[IRField], results: dict[str, FieldMappingResult]) -> None:

@@ -7,13 +7,17 @@ from pydantic import BaseModel
 
 from doc_intel.core.errors import UpstreamUnavailable
 from doc_intel.core.tenancy import TenantContext
+from doc_intel.embeddings.schemas import Hit
 from doc_intel.llm.gateway import LLMClient, complete_json
 from doc_intel.llm.prompts import load_prompt
 from doc_intel.mapping.retriever import Retriever, format_hit, select_context
+from doc_intel.mapping.schemas import LLMQuote
 from doc_intel.mapping.verifier import verify_quote
 
 NOT_FOUND = "I could not find this in the uploaded documents."
 _MARKER = re.compile(r"\s?\[(\d+)\]")
+_ROW_LABEL = re.compile(r"-R\d+\]")  # one per labelled table row
+_TABLE_HEADER = re.compile(r"\A\s*\|.*\|\n\s*\|[ \-:|]+\|\n")  # header and separator lines
 
 
 class _LLMCitation(BaseModel):
@@ -43,6 +47,20 @@ class Answer(BaseModel):
     found: bool
 
 
+def _verified(hits: list[Hit], chunk_id: str, quote: str) -> tuple[Hit, str] | None:
+    """The hit and the quote it holds verbatim. The prompt labels table rows (`[T2-R03]`) and the
+    model glues the header onto a later row: both are dropped to rescue a quote of ONE row, which
+    must then be source text. More rows pin no claim to a line, and stay unverified."""
+    if (hit := verify_quote(hits, chunk_id, quote)) is not None:
+        return hit, quote
+    labelled = LLMQuote(chunk_id=chunk_id, quote=quote).quote  # without the row labels
+    row = _TABLE_HEADER.sub("", labelled).strip()
+    one_row = "\n" not in row and len(_ROW_LABEL.findall(quote)) <= 1  # rows glued on one line
+    if one_row and (hit := verify_quote(hits, chunk_id, row)) is not None:
+        return hit, row
+    return None
+
+
 async def answer(
     ctx: TenantContext,
     question: str,
@@ -66,8 +84,8 @@ async def answer(
     reply = await complete_json(llm, messages, _LLMAnswer)
     citations = []
     for c in reply.citations:
-        hit = verify_quote(hits, c.chunk_id, c.quote)
-        if hit is not None:  # metadata from the hit payload, never from the LLM
+        if found := _verified(hits, c.chunk_id, c.quote):  # metadata from the hit, never the LLM
+            hit, quote = found
             citations.append(
                 Citation(
                     marker=c.marker,
@@ -76,7 +94,7 @@ async def answer(
                     filename=hit.filename,
                     page_number=hit.page_number,
                     section_heading=hit.section_heading,
-                    quote=c.quote,
+                    quote=quote,
                 )
             )
     if not citations:

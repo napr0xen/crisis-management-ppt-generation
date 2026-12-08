@@ -87,7 +87,10 @@ export default function ChatView({ session, update }: Props) {
       .then((r) => setLibrary(r.items))
       .catch(() => setLibrary([]));
   }, []);
-  useEffect(() => bottom.current?.scrollIntoView({ behavior: "smooth" }), [session.messages]);
+  useEffect(() => {
+    // a block body: Chrome returns a Promise here, which React would call as the cleanup
+    bottom.current?.scrollIntoView({ behavior: "smooth" });
+  }, [session.messages]);
 
   const patch = (id: string, p: Partial<Message> | ((m: Message) => Partial<Message>)) =>
     update((s) => ({

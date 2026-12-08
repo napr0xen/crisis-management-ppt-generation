@@ -200,7 +200,7 @@ Accessed only through `src/doc_intel/vector/qdrant_store.py`.
 | Setting | Value |
 |---|---|
 | Named dense vector | `dense`: size `EMBEDDING_DIMENSIONS` (1024), distance Cosine |
-| Named sparse vector | `sparse`: hashed-token BM25 term weights, `modifier = IDF` (Qdrant computes IDF; ADR-011) |
+| Named sparse vector | `sparse`: hashed-token BM25 term weights, `modifier = IDF` (Qdrant computes IDF, per query over the search filter; ADR-011) |
 | Point id | `chunk_id` = `uuid5(CHUNK_NAMESPACE, f"{document_id}:{chunk_index}")`, `CHUNK_NAMESPACE = 6f0f5a3e-2b1c-4d7e-9a8b-3c5d7e9f1a2b` (fixed forever: changing it re-keys every point) |
 
 **Payload.**

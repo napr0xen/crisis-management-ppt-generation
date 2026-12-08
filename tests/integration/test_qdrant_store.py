@@ -283,3 +283,31 @@ async def test_table_chunks_returns_every_table_chunk_of_the_documents(vector_st
     assert [(h.document_id, h.chunk_index) for h in both] == sorted(
         [(h.document_id, h.chunk_index) for h in both], key=lambda t: (t[0], t[1])
     ) and len(both) == len(expected) + 1
+
+
+async def test_ranking_does_not_depend_on_other_tenants_documents(vector_store):
+    # IDF over the whole collection let one tenant's uploads re-rank another tenant's chunks
+    def vec(second: float, terms: list[int], weight: float) -> Embedding:
+        dense = [1.0, second] + [0.0] * (DENSE_DIM - 2)
+        return Embedding(
+            dense=dense, sparse=SparseVector(indices=terms, values=[weight] * len(terms))
+        )
+
+    ctx, other, doc, other_doc = tenant(), tenant(), uuid.uuid4(), uuid.uuid4()
+    await vector_store.upsert_chunks(
+        ctx, [chunk(doc, 0), chunk(doc, 1)], [vec(0.5, [500], 1.0), vec(0.0, [501], 1.2)]
+    )
+    query = vec(0.0, [500, 501], 1.0)
+
+    async def ranked() -> list[tuple[int | None, float]]:
+        hits = await vector_store.hybrid_search(ctx, query)
+        return [(h.chunk_index, h.score) for h in hits]
+
+    before = await ranked()
+    await vector_store.upsert_chunks(
+        other,
+        [chunk(other_doc, i) for i in range(20)],
+        [vec(0.0, [501], 1.0) for _ in range(20)],
+    )
+
+    assert await ranked() == before

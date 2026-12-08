@@ -4,11 +4,14 @@ import type { ReactNode } from "react";
 // if replies grow tables or headings.
 const TOKEN = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|\*\*([^*]+)\*\*/g;
 
+// the backend escapes Markdown punctuation with a backslash: show the character alone
+const plain = (s: string) => s.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+
 export default function Markdown({ text }: { text: string }) {
   const out: ReactNode[] = [];
   let last = 0;
   for (const m of text.matchAll(TOKEN)) {
-    out.push(text.slice(last, m.index));
+    out.push(plain(text.slice(last, m.index)));
     out.push(
       m[2] ? (
         <a
@@ -18,14 +21,14 @@ export default function Markdown({ text }: { text: string }) {
           target="_blank"
           rel="noreferrer"
         >
-          {m[1]}
+          {plain(m[1])}
         </a>
       ) : (
-        <strong key={m.index}>{m[3]}</strong>
+        <strong key={m.index}>{plain(m[3])}</strong>
       ),
     );
     last = m.index + m[0].length;
   }
-  out.push(text.slice(last));
+  out.push(plain(text.slice(last)));
   return <div className="whitespace-pre-wrap break-words">{out}</div>;
 }

@@ -17,7 +17,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 MAX_MESSAGES = 20
-_MD_META = re.compile(r"([\\`*_\[\]()!<>#|~])")
+_MD_META = re.compile(r"([\\`*_\[!<>#|~])")  # not ( ) ]: Open WebUI reads \( \) \[ \] as maths
 
 
 def _md(text: str) -> str:

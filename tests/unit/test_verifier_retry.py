@@ -7,6 +7,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from doc_intel.core.config import get_settings
+from doc_intel.mapping import engine
 from doc_intel.mapping.engine import STRUCTURED_THINK_TOKENS, _near_cited, map_field, map_fields
 from tests.fakes import FakeLLM
 from tests.unit.test_mapping_engine import (
@@ -232,3 +233,16 @@ def test_the_retry_chunks_are_the_cited_ones_and_their_neighbors():
     cited = _ext(_cand("12000", (at[0], OUTAGE_Q)))
     assert _near_cited(hits, cited) == at[:2]  # chunk 4 beside 3; 9 is far, the other doc is out
     assert all(h.document_id == doc for h in _near_cited(hits, cited))
+
+
+def test_a_table_caption_line_is_no_value_of_a_content_slot():
+    hit = _hit("Table 3 - Strategic supplier scorecard, Q3 FY2026\nQuality is 40% of the score.")
+
+    def note(label, quote):
+        field = _slot_field("method", label)
+        return engine._rule_note(field, quote, [engine._evidence_at(hit, quote)], [hit])
+
+    caption = "Table 3 - Strategic supplier scorecard, Q3 FY2026"
+    assert "caption" in note("Scoring method / thresholds", caption)
+    assert note("Scorecard table title", caption) is None  # a slot that asks for the name
+    assert note("Scoring method / thresholds", "Quality is 40% of the score.") is None
