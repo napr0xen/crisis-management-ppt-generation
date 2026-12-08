@@ -896,3 +896,18 @@ Cause: the user's request to shorten the end-to-end run on the three test docume
     | mapping seconds | 3425 | 3274 | 3588 | 4515 |
 
   - **Browser (Chrome, throwaway backend):** upload, template pick, progress and finished deck worked, no console errors. Open: at a 574 px wide window the message box collapses and Send is clipped.
+
+---
+
+## Phase 41: UI reliability and comparable runs
+
+Cause: the six-scout audit after Phase 40. The user approved three items. No call-count reduction was found that keeps recall, so no mapping code changes.
+
+- **Entry:** Phase 40 measured (ADR-024).
+- **Done:**
+  - Narrow screens: below 768 px the sidebar stacks above the chat and the input row wraps; the template table scrolls sideways.
+  - A reload during a job no longer leaves Send disabled; a stream that ends early and a re-render that outlasts the 120 s wait are reported.
+  - The download card signs a new link on each click and replaces the expiring link in the reply text.
+  - Pinned model-server command and a cold-cache replay check (ADR-025); stale README lines.
+- **Open:** a reload still loses the job's result in that chat, and a reload during ingestion or template analysis stops before mapping starts (server work, not planned); replay after a server restart not run; HarbourLink slide 8 description slot (Phase 39).
+- **Status:** gate passed; not committed. ruff check and format clean; `alembic check`: no new upgrade operations; `pytest tests/unit tests/integration tests/security`: 2973 passed; Playwright 16 passed (includes one live generation and download); ECC quality gate clean. Checked in Chrome at 574 px and 406 px. The live accuracy benchmark was not run: no `src/` change.

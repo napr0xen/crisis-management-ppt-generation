@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   chat,
   getConflicts,
   getRun,
   listTemplates,
   uploadFile,
-  type Artifact,
   type ChatBody,
+  type DoneEvent,
   type LibraryTemplate,
   type ResolveResult,
 } from "../api";
-import { stageOf, type Message, type Session, type Stage } from "../store";
+import { CONNECTION_LOST, stageOf, type Message, type Session, type Stage } from "../store";
 import ConflictCard from "./ConflictCard";
 import Markdown from "./Markdown";
 
@@ -53,10 +53,23 @@ function Progress({ stage, status }: { stage?: Stage; status?: string }) {
   );
 }
 
-function DownloadCard({ artifact, version }: { artifact: Artifact; version?: number }) {
+// a run's reply text carries its own signed link, which expires: the card replaces it
+const REPLY_LINK = /\n*\[[^\]]*\]\([^)\s]*\/v1\/artifacts\/[^)\s]*\)(\nThe download link expires[^\n]*)?/g;
+
+function DownloadCard({ message }: { message: Message }) {
+  const { artifact, version, projectId, runId } = message;
+  if (!artifact) return null;
+  // a signed link lasts minutes and the chat is kept for good: sign a new one on each click
+  async function download(e: MouseEvent) {
+    if (!projectId || !runId) return;
+    e.preventDefault();
+    const run = await getRun(projectId, runId).catch(() => null);
+    window.location.assign((run?.artifact ?? artifact!).download_url);
+  }
   return (
     <a
       href={artifact.download_url}
+      onClick={download}
       className="mt-3 flex items-center gap-3 rounded-lg border border-emerald-300 bg-emerald-50 p-3 hover:bg-emerald-100"
     >
       <span className="rounded bg-emerald-600 px-2 py-1 text-xs font-bold uppercase text-white">
@@ -147,14 +160,14 @@ export default function ChatView({ session, update }: Props) {
       if (chosen.startsWith("lib:")) body.library_template_id = chosen.slice(4);
       if (notes.length) patch(reply.id, { content: notes.join("\n") + "\n\n" });
 
-      let done: { project_id: string; mapping_run_id: string | null; artifact_id: string | null } =
-        { project_id: "", mapping_run_id: null, artifact_id: null };
+      let done: DoneEvent | undefined;
       await chat(chatId, body, {
         status: (d) => patch(reply.id, (m) => ({ status: d, stage: stageOf(d) ?? m.stage })),
         delta: (c) => patch(reply.id, (m) => ({ content: m.content + c + "\n\n" })),
         error: (_code, message) => patch(reply.id, { error: message }),
         done: (d) => (done = d),
       });
+      if (!done) throw new Error(CONNECTION_LOST);
       const final: Partial<Message> = { pending: false, status: undefined };
       if (done.mapping_run_id && done.artifact_id) {
         const [run, conflicts] = await Promise.all([
@@ -183,8 +196,9 @@ export default function ChatView({ session, update }: Props) {
       conflicts: r.remaining_conflicts,
       artifact: r.artifact,
     });
+    if (r.artifact) return;
     // the render did not finish within the API's wait: poll the run until its artifact exists
-    for (let i = 0; !r.artifact && i < 120; i++) {
+    for (let i = 0; i < 120; i++) {
       await new Promise((ok) => setTimeout(ok, 1000));
       const run = await getRun(msg.projectId!, r.mapping_run_id).catch(() => null);
       if (run?.status === "failed") {
@@ -196,6 +210,7 @@ export default function ChatView({ session, update }: Props) {
         return;
       }
     }
+    patch(msg.id, { error: "Re-rendering is taking longer than expected, so no file is ready yet." });
   }
 
   const pptxAttached = files.filter((f) => f.name.toLowerCase().endsWith(".pptx"));
@@ -216,7 +231,9 @@ export default function ChatView({ session, update }: Props) {
                 m.role === "user" ? "bg-indigo-600 text-white" : "bg-white shadow-sm"
               }`}
             >
-              {m.content && <Markdown text={m.content.trim()} />}
+              {m.content && (
+                <Markdown text={(m.runId ? m.content.replace(REPLY_LINK, "") : m.content).trim()} />
+              )}
               {!!m.files?.length && (
                 <div className="mt-2 flex flex-wrap gap-1">
                   {m.files.map((f) => (
@@ -228,7 +245,7 @@ export default function ChatView({ session, update }: Props) {
               )}
               {m.pending && <Progress stage={m.stage} status={m.status} />}
               {m.error && <div className="mt-2 text-red-700">{m.error}</div>}
-              {m.artifact && <DownloadCard artifact={m.artifact} version={m.version} />}
+              <DownloadCard message={m} />
               {!!m.conflicts?.length && m.projectId && m.runId && (
                 <ConflictCard
                   key={m.runId}
@@ -274,7 +291,7 @@ export default function ChatView({ session, update }: Props) {
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2">
+        <div className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
           <input
             ref={fileInput}
             type="file"
@@ -331,11 +348,11 @@ export default function ChatView({ session, update }: Props) {
                 e.currentTarget.form?.requestSubmit();
               }
             }}
-            className="flex-1 resize-none rounded-md border px-3 py-2 text-sm"
+            className="order-first w-full resize-none rounded-md border px-3 py-2 text-sm sm:order-none sm:w-auto sm:flex-1"
           />
           <button
             disabled={busy}
-            className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+            className="ml-auto rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
           >
             Send
           </button>

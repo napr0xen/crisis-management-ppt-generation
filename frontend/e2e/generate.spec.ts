@@ -191,3 +191,152 @@ test("the picked deck, not the source, is sent as the template", async ({ page }
   expect(body.template_document_id).toBe(pptx.document_id);
   expect(body).not.toHaveProperty("library_template_id");
 });
+
+// a saved chat is put in the browser before the app starts; no model or job is involved
+async function seed(page: Page, ...sessions: { messages: object[] }[]) {
+  const saved = sessions.map((s, i) => ({ id: `s${i}`, title: `Chat ${i}`, createdAt: i, ...s }));
+  await page.addInitScript(
+    ([chats, settings]) => {
+      if (localStorage.getItem("docintel.sessions")) return;
+      localStorage.setItem("docintel.sessions", chats);
+      localStorage.setItem("docintel.settings", settings);
+    },
+    [JSON.stringify(saved), JSON.stringify({ token: process.env.E2E_TOKEN, userId: "local-user" })],
+  );
+  await page.goto("/");
+}
+
+for (const [width, height] of [
+  [320, 568],
+  [375, 667],
+  [574, 400],
+]) {
+  test(`the chat is usable at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await seed(page, ...Array.from({ length: 30 }, () => ({ messages: [] })));
+    await expect(page.getByRole("button", { name: "Send" })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole("button", { name: "Attach" })).toBeInViewport({ ratio: 1 });
+    expect((await page.getByRole("textbox").boundingBox())!.width).toBeGreaterThan(200);
+    await page.getByRole("button", { name: "New chat or templates" }).click();
+    // a trial click fails if the menu is clipped or covered
+    await page.getByRole("button", { name: "New chat", exact: true }).click({ trial: true });
+  });
+}
+
+test("a reload during a job does not leave the chat stuck", async ({ page }) => {
+  await seed(page, {
+    messages: [{ id: "a", role: "assistant", content: "", pending: true, stage: "mapping" }],
+  });
+  await expect(page.getByText(/Connection lost/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+});
+
+const link = (v: string) => `http://127.0.0.1:8010/v1/artifacts/a1/download?exp=1&sig=${v}`;
+const deck = (v: string) => ({
+  id: "a1",
+  mapping_run_id: "r",
+  format: "pptx",
+  filename: "deck_v1.pptx",
+  size_bytes: 2048,
+  download_url: link(v),
+  created_at: "2026-01-01T00:00:00Z",
+});
+const finished = {
+  id: "a",
+  role: "assistant",
+  content: `Filled 3 fields.\n\n[Download the filled template](${link("old")})\nThe download link expires, so download the file soon.`,
+  projectId: "p",
+  runId: "r",
+  artifact: deck("old"),
+};
+
+for (const [name, status, used] of [
+  ["a fresh link is used for the download", 200, "new"],
+  ["the saved link is used when no fresh one can be fetched", 404, "old"],
+] as const) {
+  test(name, async ({ page }) => {
+    await page.route("**/mapping-runs/r", (route) =>
+      route.fulfill({ status, json: { id: "r", artifact: deck("new") } }),
+    );
+    await page.route("**/v1/artifacts/**", (route) =>
+      route.fulfill({ headers: { "content-disposition": "attachment; filename=deck.pptx" }, body: "x" }),
+    );
+    await seed(page, { messages: [finished] });
+    await expect(page.getByText("Filled 3 fields.")).toBeVisible();
+    // the link written into the reply expires too: the card is the one download
+    await expect(page.getByText(/Download the filled template|link expires/)).toHaveCount(0);
+    const download = page.waitForEvent("download");
+    await page.getByRole("link", { name: /deck_v1\.pptx/ }).click();
+    expect((await download).url()).toBe(link(used));
+  });
+}
+
+test("a reply that stops before it is done is reported", async ({ page }) => {
+  await page.route("**/v1/pipe/chat", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: `event: delta\ndata: ${JSON.stringify({ content: "Half an answer" })}\n\n`,
+    }),
+  );
+  await seed(page, { messages: [] });
+  await page.getByRole("textbox").fill("Where is it from?");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Connection lost/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+});
+
+test("a re-render that never finishes is reported", async ({ page }) => {
+  const conflict = {
+    field_key: "owner",
+    field_label: "Owner",
+    slide_number: 1,
+    section_title: null,
+    candidates: [
+      { index: 0, value: "Ann", source_filename: "a.docx", page_number: null, verbatim_quote: "Ann" },
+    ],
+  };
+  await page.route("**/resolve-conflicts", (route) =>
+    route.fulfill({
+      json: { mapping_run_id: "r2", version: 2, job_id: "j", status: "rendering", artifact: null, remaining_conflicts: [] },
+    }),
+  );
+  await page.route("**/mapping-runs/r2", (route) =>
+    route.fulfill({ json: { id: "r2", status: "rendering", artifact: null } }),
+  );
+  await page.clock.install();
+  await seed(page, { messages: [{ ...finished, conflicts: [conflict] }] });
+  await page.getByRole("button", { name: /Ann/ }).click();
+  await page.getByRole("button", { name: /Apply/ }).click();
+  const gaveUp = page.getByText(/taking longer than expected/);
+  await expect
+    .poll(
+      async () => {
+        await page.clock.runFor(10_000);
+        return gaveUp.count();
+      },
+      { timeout: 60_000, intervals: [100] },
+    )
+    .toBe(1);
+  // with no card for the new version, the old version's link must not come back
+  await expect(page.getByText(/Download the filled template|link expires/)).toHaveCount(0);
+});
+
+test("every template column can be reached on a narrow screen", async ({ page }) => {
+  const template = {
+    id: "t", name: "quarterly_department_review", description: "", category: null, format: "pptx",
+    filename: "quarterly_department_review.pptx", size_bytes: 1, created_at: "2026-01-01T00:00:00Z",
+    slide_count: 8, field_count: 119, table_count: 0, chart_count: 0, anchor_count: 1, scan_status: "ready",
+  };
+  await page.route("**/v1/library/templates", (route) =>
+    route.fulfill({ json: { items: [template], scans: [] } }),
+  );
+  await page.setViewportSize({ width: 375, height: 667 });
+  await seed(page, { messages: [] });
+  await page.getByRole("button", { name: "Templates", exact: true }).click();
+  const remove = page.getByRole("button", { name: "Delete" });
+  // scrolls as a user can (a hidden overflow does not), then the button must be on screen
+  const section = page.locator("section", { has: page.getByRole("table") });
+  expect(await section.evaluate((el) => getComputedStyle(el).overflowX)).toBe("auto");
+  await remove.scrollIntoViewIfNeeded();
+  await expect(remove).toBeInViewport({ ratio: 1 });
+});

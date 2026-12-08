@@ -476,3 +476,15 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 **Consequences.**
 - Compare a candidate only with a control run made the same day.
 - One run is not a baseline: a "no new wrong slot" gate needs a same-day control, and a difference of a few slots on HarbourLink is within what unchanged code produces.
+
+## ADR-025 — Pinned model-server versions; cold-cache replay is the drift check
+
+**Status:** Accepted (Phase 41). Extends ADR-023 and ADR-024.
+
+**Context.** ADR-024 saw replies to unchanged requests drift, and a server restart moved `transformers` from 5.24.1 to 5.27.0: the start command pinned only `mlx-lm`.
+
+**Decision.** The documented start command (`.env.example`) pins `mlx-lm` 0.32.2, `mlx` 0.32.5, `transformers` 5.27.0 and `tokenizers` 0.23.3, with the flags of the running server (`--prompt-cache-size 2 --prompt-cache-bytes 1G --kv-bits 8`). Before a candidate is compared with a control run, 16 saved requests are replayed with the prompt cache emptied before each (`data/parser_eval/scripts/replay41.py TAG`).
+
+**Measured.** Two passes in one server process gave identical replies, 16 of 16. Against the `_z1` run (an earlier process, same library versions): 15 of 16. The one difference started from an empty cache in both, so the prompt cache does not explain it.
+
+**Limits.** No cause is identified for the drift of ADR-024. A pass after a server restart has not been run. Pinning removes one variable; it does not show that replies are stable across processes.

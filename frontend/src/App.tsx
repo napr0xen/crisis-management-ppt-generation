@@ -24,7 +24,7 @@ export default function App() {
     setSessions((all) => all.map((s) => (s.id === id ? fn(s) : s)));
 
   return (
-    <div className="flex h-screen text-slate-800">
+    <div className="flex h-dvh flex-col text-slate-800 md:flex-row">
       <Sidebar
         sessions={sessions}
         activeId={activeId}
@@ -37,7 +37,7 @@ export default function App() {
         onTemplates={() => setView("templates")}
         onSettings={() => setSettings(true)}
       />
-      <main className="flex-1 overflow-y-auto">
+      <main className="min-h-0 flex-1 overflow-y-auto">
         {view === "templates" ? (
           <TemplatesPage />
         ) : active ? (

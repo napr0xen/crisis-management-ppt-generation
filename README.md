@@ -4,7 +4,7 @@ A local-first, domain-agnostic RAG platform. You chat in **Open WebUI**: upload 
 
 > The repo name reflects the first use case (crisis-management slide decks). Nothing in the platform is domain-specific.
 
-**Status:** Phases 1-9 complete (foundation, ingestion, embeddings + Qdrant, grounded Q&A, template intelligence, evidence mapping, surgical PPTX/DOCX/XLSX writers with signed downloads, Open WebUI Pipe, template library). See [docs/implementation-roadmap.md](docs/implementation-roadmap.md).
+**Status:** see [docs/implementation-roadmap.md](docs/implementation-roadmap.md), which records each phase's gate and open items.
 
 ## How it works
 
@@ -27,9 +27,10 @@ Open WebUI chat ──Pipe Function──▶ FastAPI (native, MPS) ──▶ Pos
 
 - ML runs natively because Docker on macOS has no Metal/MPS access.
 - Cap Docker Desktop's VM memory at **3 GB**.
-- Default LLM: `qwen3:14b` (Q4_K_M, 10 GB resident at 8k context): `ollama pull qwen3:14b`. Use `qwen3:4b` (3.9 GB) if memory is tight.
+- Default LLM: `qwen3:14b` (Q4_K_M, 10 GB resident at 8k context; the default `LLM_NUM_CTX` is 32768, which needs more, see the budget table below): `ollama pull qwen3:14b`. Use `qwen3:4b` (3.9 GB) if memory is tight.
 - Jobs run one at a time (`JOB_CONCURRENCY=1`). Docling and the reranker load lazily.
 - Start Ollama with `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_KEEP_ALIVE=10m`.
+- Faster on Apple silicon: serve the LLM with `mlx_lm.server` instead (pinned start command in `.env.example`; embeddings stay on Ollama).
 - Full budget table: [docs/architecture.md § 6](docs/architecture.md#6-memory-budget-24-gb-unified-memory).
 
 ## Quick start
@@ -89,9 +90,9 @@ Conventions: [docs/development-guidelines.md](docs/development-guidelines.md).
 | [system-design.md](docs/system-design.md) | modules, `AnchorMap`, `TemplateIR`, `FieldMappingResult`, state machine, writers |
 | [data-model.md](docs/data-model.md) | PostgreSQL schema, Qdrant collection, storage layout |
 | [api-specification.md](docs/api-specification.md) | endpoints, auth headers, SSE events, schemas |
-| [implementation-roadmap.md](docs/implementation-roadmap.md) | phases 0–12 with entry/exit gates |
+| [implementation-roadmap.md](docs/implementation-roadmap.md) | every phase with its entry/exit gates |
 | [development-guidelines.md](docs/development-guidelines.md) | layout, typing, async, errors, logging, config, git |
 | [testing-strategy.md](docs/testing-strategy.md) | unit, integration, isolation, RAG eval, template fidelity |
-| [DECISIONS.md](docs/DECISIONS.md) | ADR-001 … ADR-014 |
+| [DECISIONS.md](docs/DECISIONS.md) | the architecture decision records |
 
 Contributor and agent rules: [CLAUDE.md](CLAUDE.md).

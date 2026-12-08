@@ -170,7 +170,7 @@ export default function TemplatesPage() {
         </section>
       )}
 
-      <section className="overflow-hidden rounded-xl bg-white shadow-sm">
+      <section className="overflow-x-auto rounded-xl bg-white shadow-sm">
         <table className="w-full text-sm">
           <thead className="bg-slate-100 text-left text-xs uppercase text-slate-500">
             <tr>

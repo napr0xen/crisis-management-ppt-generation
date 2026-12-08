@@ -88,7 +88,7 @@ Rules for code under `src/doc_intel/`. Module responsibilities: [system-design.m
 | `SIGNED_URL_TTL_S` | `900` | |
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:8000` | prefix for `download_url` |
 | `LLM_PROVIDER` | `ollama` | `ollama` \| `openai_compat` (any OpenAI-compatible `/v1` server, e.g. `mlx_lm.server`, LM Studio, vLLM); `anthropic` planned (ADR-005) |
-| `LLM_BASE_URL` | `http://127.0.0.1:11434` | `ollama`: the native API root (not `/v1`); `openai_compat`: the `/v1` root (`http://127.0.0.1:8080/v1` for `mlx_lm.server --model mlx-community/Qwen3-14B-4bit --host 127.0.0.1 --port 8080`; `--prompt-cache-size 0` makes the same input give the same output at a measured cost in speed and accuracy, see ADR-023) |
+| `LLM_BASE_URL` | `http://127.0.0.1:11434` | `ollama`: the native API root (not `/v1`); `openai_compat`: the `/v1` root (`http://127.0.0.1:8080/v1` for `mlx_lm.server`, started with the pinned command in `.env.example` so a restart cannot upgrade a library; `--prompt-cache-size 0` makes the same input give the same output at a measured cost in speed and accuracy, see ADR-023) |
 | `LLM_MODEL` | `qwen3:14b` | low-RAM fallback `qwen3:4b` |
 | `LLM_API_KEY` | empty | bearer key for `openai_compat` (empty = no header); never logged |
 | `LLM_NUM_CTX` | `32768` | Context window. `ollama` sends it as `num_ctx`; `openai_compat` does not send it, so set it to the server's context. Field-extraction prompts take up to `max(6144, LLM_NUM_CTX // 2)` tokens (6 retrieved chunks at 8192, 26 at 32768, system-design § 7); IR and Q&A prompts stay sized for 8k; the rest goes to reasoning and the reply. Any value >= 8192 works |

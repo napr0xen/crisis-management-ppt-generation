@@ -18,8 +18,8 @@ export default function Sidebar(p: Props) {
     ["Templates", p.onTemplates],
   ];
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r bg-slate-900 text-slate-100">
-      <div className="px-4 py-4 text-lg font-semibold">Doc Intel</div>
+    <aside className="flex w-full shrink-0 flex-col border-b bg-slate-900 text-slate-100 md:w-64 md:border-r md:border-b-0">
+      <div className="px-4 py-2 text-lg font-semibold md:py-4">Doc Intel</div>
       <div className="relative flex items-center justify-between px-4 pb-2 text-xs uppercase tracking-wide text-slate-400">
         <span>Chats</span>
         <button
@@ -47,7 +47,7 @@ export default function Sidebar(p: Props) {
           </div>
         )}
       </div>
-      <nav className="flex-1 space-y-0.5 overflow-y-auto px-2">
+      <nav className="max-h-20 space-y-0.5 overflow-y-auto px-2 md:max-h-none md:flex-1">
         {p.sessions.map((s) => (
           <button
             key={s.id}
@@ -60,7 +60,7 @@ export default function Sidebar(p: Props) {
           </button>
         ))}
       </nav>
-      <div className="space-y-1 border-t border-slate-700 p-2 text-sm">
+      <div className="flex gap-1 border-t border-slate-700 p-2 text-sm md:flex-col">
         <button
           onClick={p.onTemplates}
           className={`block w-full rounded px-3 py-2 text-left ${
