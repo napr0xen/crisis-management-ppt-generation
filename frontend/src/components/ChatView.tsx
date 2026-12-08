@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import {
+  ApiError,
   chat,
   getConflicts,
   getRun,
+  listArtifacts,
+  listProjects,
   listTemplates,
   uploadFile,
   type ChatBody,
@@ -22,6 +25,29 @@ const STEPS: [Stage, string][] = [
   ["rendering", "Rendering"],
 ];
 const MAX_MESSAGES = 50; // api: pipe/chat takes 1..50 messages
+const RECOVER_MS = 5000;
+const RECOVER_FOR_MS = 60 * 60_000;
+
+// the deck already exists: one failed read must not hide it
+async function retry<T>(read: () => Promise<T>, tries = 4): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await read();
+    } catch (e) {
+      if (i === tries) throw e;
+      await new Promise((ok) => setTimeout(ok, 1000));
+    }
+  }
+}
+
+async function finishedRun(projectId: string, runId: string): Promise<Partial<Message>> {
+  const [run, conflicts] = await Promise.all([
+    retry(() => getRun(projectId, runId)),
+    retry(() => getConflicts(projectId, runId)),
+  ]);
+  const { id, summary, artifact } = run;
+  return { stage: "done", projectId, runId: id, summary, artifact, conflicts };
+}
 
 type Props = {
   session: Session;
@@ -48,7 +74,10 @@ function Progress({ stage, status }: { stage?: Stage; status?: string }) {
           </li>
         ))}
       </ol>
-      {status && <div className="mt-1 text-xs text-slate-500">{status}</div>}
+      {/* always rendered: a live region added together with its text is not announced */}
+      <div aria-live="polite" className="mt-1 text-xs text-slate-500">
+        {status}
+      </div>
     </div>
   );
 }
@@ -94,6 +123,12 @@ export default function ChatView({ session, update }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const busy = session.messages.some((m) => m.pending);
+  const last = session.messages.at(-1);
+  // shortcut: a conflict re-render is also "newer than the lost reply", so a chat that can
+  // re-render is not searched; match on a run id if the API ever sends it before the stream ends
+  const rerenders = session.messages.some((m) => m.conflicts?.length || m.version);
+  const lost =
+    !rerenders && last?.error === CONNECTION_LOST && !last.artifact && last.startedAt ? last : null;
 
   useEffect(() => {
     listTemplates()
@@ -103,7 +138,7 @@ export default function ChatView({ session, update }: Props) {
   useEffect(() => {
     // a block body: Chrome returns a Promise here, which React would call as the cleanup
     bottom.current?.scrollIntoView({ behavior: "smooth" });
-  }, [session.messages]);
+  }, [session.messages.length, last?.content, last?.artifact, last?.error]);
 
   const patch = (id: string, p: Partial<Message> | ((m: Message) => Partial<Message>)) =>
     update((s) => ({
@@ -112,6 +147,37 @@ export default function ChatView({ session, update }: Props) {
         m.id === id ? { ...m, ...(typeof p === "function" ? p(m) : p) } : m,
       ),
     }));
+
+  // a lost reply's job goes on in the server: look for its deck until another message is sent
+  useEffect(() => {
+    if (!lost) return;
+    const { id, startedAt = 0 } = lost;
+    let stopped = false;
+    let timer: number | undefined;
+    async function look() {
+      if (stopped || Date.now() > startedAt + RECOVER_FOR_MS) return;
+      try {
+        const project = (await listProjects()).find((p) => p.openwebui_chat_id === session.id);
+        // shortcut: browser and server clocks are assumed to be one machine's
+        const made = project
+          ? (await listArtifacts(project.id)).find((a) => Date.parse(a.created_at) >= startedAt)
+          : undefined;
+        if (made) {
+          const final = await finishedRun(project!.id, made.mapping_run_id);
+          if (!stopped) patch(id, { ...final, error: undefined });
+          return;
+        }
+      } catch {
+        // the server may be restarting: look again
+      }
+      if (!stopped) timer = window.setTimeout(look, RECOVER_MS);
+    }
+    look();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [lost?.id]);
 
   async function send() {
     const chatId = session.id;
@@ -128,7 +194,13 @@ export default function ChatView({ session, update }: Props) {
       content,
       files: attached.map((f) => f.name),
     };
-    const reply: Message = { id: crypto.randomUUID(), role: "assistant", content: "", pending: true };
+    const reply: Message = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      content: "",
+      pending: true,
+      startedAt: Date.now(),
+    };
     const history = [...session.messages, user]
       .filter((m) => m.content)
       .slice(-MAX_MESSAGES)
@@ -154,7 +226,15 @@ export default function ChatView({ session, update }: Props) {
           body.files.push({ openwebui_file_id: fileId, filename: f.name });
           if (chosen === `att:${f.name}`) body.template_document_id = up.document_id;
         } catch (e) {
-          notes.push(`Could not upload ${f.name}: ${(e as Error).message}`);
+          const note = `Could not upload ${f.name}: ${(e as Error).message}`;
+          // without the chosen template the router could silently fill a different one
+          if (chosen === `att:${f.name}`) {
+            setText(text);
+            setFiles(attached);
+            setTemplate(chosen);
+            throw new Error([...notes, note].join("\n"));
+          }
+          notes.push(note);
         }
       }
       if (chosen.startsWith("lib:")) body.library_template_id = chosen.slice(4);
@@ -170,18 +250,11 @@ export default function ChatView({ session, update }: Props) {
       if (!done) throw new Error(CONNECTION_LOST);
       const final: Partial<Message> = { pending: false, status: undefined };
       if (done.mapping_run_id && done.artifact_id) {
-        const [run, conflicts] = await Promise.all([
-          getRun(done.project_id, done.mapping_run_id),
-          getConflicts(done.project_id, done.mapping_run_id),
-        ]);
-        Object.assign(final, {
-          stage: "done",
-          projectId: done.project_id,
-          runId: run.id,
-          summary: run.summary,
-          artifact: run.artifact,
-          conflicts,
+        const run = finishedRun(done.project_id, done.mapping_run_id).catch((e) => {
+          // the deck exists: anything but a refusal leaves it to be looked up again
+          throw e instanceof ApiError && e.status < 500 ? e : new Error(CONNECTION_LOST);
         });
+        Object.assign(final, await run);
       }
       patch(reply.id, final);
     } catch (e) {
@@ -343,7 +416,8 @@ export default function ChatView({ session, update }: Props) {
             placeholder="Ask a question or describe the deck to generate"
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // Enter also confirms an IME composition, which is not a submit
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 e.currentTarget.form?.requestSubmit();
               }

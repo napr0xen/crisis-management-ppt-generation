@@ -1,8 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { loadSettings, saveSettings } from "../api";
 
 export default function SettingsDialog({ onClose }: { onClose: () => void }) {
   const [s, setS] = useState(loadSettings);
+  useEffect(() => {
+    // with no saved token the app cannot work, so the dialog stays
+    const escape = (e: KeyboardEvent) => e.key === "Escape" && loadSettings().token && onClose();
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [onClose]);
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center bg-slate-900/40">
       <form

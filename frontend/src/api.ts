@@ -104,7 +104,8 @@ export async function chat(chatId: string, body: ChatBody, on: ChatHandlers): Pr
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   for (;;) {
-    const { value, done } = await reader.read();
+    // a dropped network makes the read throw: the caller treats both as a stream with no "done"
+    const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
     if (done) break;
     buffer += value;
     let end: number;
@@ -187,6 +188,15 @@ export const getConflicts = (projectId: string, runId: string) =>
 
 export const resolveConflicts = (projectId: string, runId: string, resolutions: Resolution[]) =>
   call<ResolveResult>(`${runPath(projectId, runId)}/resolve-conflicts`, json({ resolutions }));
+
+export const listProjects = () =>
+  // shortcut: the newest 200 projects, page if one user ever has more chats
+  call<{ items: { id: string; openwebui_chat_id: string | null }[] }>("/v1/projects?limit=200").then(
+    (r) => r.items,
+  );
+
+export const listArtifacts = (projectId: string) =>
+  call<{ items: Artifact[] }>(`/v1/projects/${projectId}/artifacts`).then((r) => r.items);
 
 // ---- template library ----
 

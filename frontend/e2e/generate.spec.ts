@@ -340,3 +340,257 @@ test("every template column can be reached on a narrow screen", async ({ page })
   await remove.scrollIntoViewIfNeeded();
   await expect(remove).toBeInViewport({ ratio: 1 });
 });
+
+const sse = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+const ran = { project_id: "p", mapping_run_id: "r", artifact_id: "a1" };
+const run = { id: "r", status: "completed", summary: {}, artifact: deck("new") };
+const card = (page: Page) => page.getByRole("link", { name: /deck_v1\.pptx/ });
+
+async function ask(page: Page) {
+  await page.getByRole("textbox").fill("Fill it");
+  await page.getByRole("button", { name: "Send" }).click();
+}
+
+test("a finished deck is shown although reading it failed at first", async ({ page }) => {
+  let reads = 0;
+  await page.route("**/v1/pipe/chat", (route) =>
+    route.fulfill({ contentType: "text/event-stream", body: sse("done", ran) }),
+  );
+  // a 4xx, as the page-error fixture rejects a 5xx
+  await page.route("**/mapping-runs/r", (route) =>
+    reads++ < 2 ? route.fulfill({ status: 429, json: {} }) : route.fulfill({ json: run }),
+  );
+  await page.route("**/mapping-runs/r/conflicts", (route) => route.fulfill({ json: { items: [] } }));
+  await seed(page, { messages: [] });
+  await ask(page);
+  await expect(card(page)).toBeVisible();
+});
+
+test("a scan the server no longer knows stops showing as scanning", async ({ page }) => {
+  const scan = { scan_id: "s", name: "lost_scan", status: "scanning", progress: null, template_id: null, error_code: null };
+  let polls = 0;
+  await page.route("**/v1/library/templates", (route) =>
+    route.fulfill({ json: { items: [], scans: polls > 1 ? [] : [scan] } }),
+  );
+  // the first error is not a 404 and must keep the scan polling
+  await page.route("**/v1/library/scans/s", (route) =>
+    route.fulfill({ status: polls++ ? 404 : 429, json: {} }),
+  );
+  await seed(page, { messages: [] });
+  await page.getByRole("button", { name: "Templates", exact: true }).click();
+  await expect(page.getByText("lost_scan")).toBeVisible();
+  await expect(page.getByText("lost_scan")).toHaveCount(0);
+  expect(polls).toBe(2);
+});
+
+test("a double click uploads a template once", async ({ page }) => {
+  let posts = 0;
+  await page.route("**/v1/library/templates", async (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: { items: [], scans: [] } });
+    posts++;
+    await new Promise((ok) => setTimeout(ok, 500));
+    await route.fulfill({ status: 429, json: { error: { message: "busy now" } } });
+  });
+  await seed(page, { messages: [] });
+  await page.getByRole("button", { name: "Templates", exact: true }).click();
+  await page.locator('input[type="file"]').setInputFiles(file("status_template.pptx"));
+  const upload = page.getByRole("button", { name: "Upload & scan" });
+  await upload.dblclick();
+  await expect(page.getByText("busy now")).toBeVisible();
+  expect(posts).toBe(1);
+  await expect(upload).toBeEnabled(); // a failed upload can be tried again
+});
+
+test("Enter during IME composition does not send", async ({ page }) => {
+  await seed(page, { messages: [] });
+  const box = page.getByRole("textbox");
+  await box.fill("にほん");
+  await box.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await expect(box).toHaveValue("にほん");
+});
+
+test("a chosen template that fails to upload sends no chat", async ({ page }) => {
+  let chats = 0;
+  await page.route("**/v1/pipe/chat", (route) => {
+    chats++;
+    return route.fulfill({ contentType: "text/event-stream", body: sse("done", ran) });
+  });
+  await page.route("**/v1/pipe/files", (route) =>
+    route.fulfill({ status: 422, json: { error: { message: "bad deck" } } }),
+  );
+  await seed(page, { messages: [] });
+  await attach(page, "status_template.pptx");
+  await page.getByLabel("Template", { exact: true }).selectOption("att:status_template.pptx");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Could not upload status_template.pptx: bad deck")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+  expect(chats).toBe(0);
+  // the draft comes back, so nothing has to be attached again
+  await expect(page.getByRole("button", { name: "Remove status_template.pptx" })).toBeVisible();
+  await expect(page.getByLabel("Template", { exact: true })).toHaveValue("att:status_template.pptx");
+});
+
+// the API as it looks after a reload: the chat's project and its artifacts, newest first
+async function fakeProject(page: Page, artifacts: () => object[]) {
+  const calls = { projects: 0 };
+  await page.route(/\/v1\/projects(\?.*)?$/, (route) => {
+    calls.projects++;
+    const items = ["s0", "s1"].map((chat) => ({ id: "p", openwebui_chat_id: chat }));
+    return route.fulfill({ json: { items } });
+  });
+  await page.route("**/v1/projects/p/artifacts", (route) =>
+    route.fulfill({ json: { items: artifacts() } }),
+  );
+  await page.route("**/mapping-runs/r", (route) => route.fulfill({ json: run }));
+  await page.route("**/mapping-runs/r/conflicts", (route) => route.fulfill({ json: { items: [] } }));
+  return calls;
+}
+const lostReply = (startedAt: number) => ({ id: "a", role: "assistant", content: "", pending: true, startedAt });
+const at = (ms: number) => ({ ...deck("new"), created_at: new Date(ms).toISOString() });
+
+test("a deck finished after a reload is shown, an older one is not", async ({ page }) => {
+  const startedAt = Date.now() - 60_000;
+  const old = { ...at(startedAt - 1000), mapping_run_id: "old" };
+  let reads = 0;
+  await fakeProject(page, () => (reads++ ? [at(startedAt + 1000), old] : [old]));
+  await seed(page, { messages: [lostReply(startedAt)] });
+  await expect(page.getByText(/Connection lost/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+  await expect.poll(() => reads).toBe(1);
+  await expect(card(page)).toHaveCount(0);
+  await expect(card(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Connection lost/)).toHaveCount(0);
+});
+
+test("a reply that lost its stream picks up the deck", async ({ page }) => {
+  await page.route("**/v1/pipe/chat", (route) =>
+    route.fulfill({ contentType: "text/event-stream", body: sse("delta", { content: "Half" }) }),
+  );
+  await fakeProject(page, () => [at(Date.now() + 1000)]);
+  await seed(page, { messages: [] });
+  await ask(page);
+  await expect(card(page)).toBeVisible();
+});
+
+test("a stream that breaks mid-way counts as a lost reply", async ({ page }) => {
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith("/v1/pipe/chat")) return real(input, init);
+      return new Response(new ReadableStream({ pull: (c) => c.error(new TypeError("network error")) }));
+    };
+  });
+  await fakeProject(page, () => [at(Date.now() + 1000)]);
+  await seed(page, { messages: [] });
+  await ask(page);
+  await expect(card(page)).toBeVisible();
+});
+
+test("a chat that can re-render is not searched for a lost deck", async ({ page }) => {
+  const calls = await fakeProject(page, () => [at(Date.now())]);
+  const earlier = { id: "e", role: "assistant", content: "Earlier", version: 2 };
+  await seed(page, { messages: [earlier, lostReply(Date.now() - 60_000)] });
+  await expect(page.getByText(/Connection lost/)).toBeVisible();
+  await page.waitForTimeout(1000);
+  expect(calls.projects).toBe(0);
+});
+
+test("a deck whose first reads all fail is picked up later", async ({ page }) => {
+  await page.route("**/v1/pipe/chat", (route) =>
+    route.fulfill({ contentType: "text/event-stream", body: sse("done", ran) }),
+  );
+  await fakeProject(page, () => [at(Date.now() + 1000)]);
+  // faked in the page: a real 502 would trip the console-error guard
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    let reads = 0;
+    window.fetch = async (input, init) =>
+      /mapping-runs\/r$/.test(String(input)) && reads++ < 4
+        ? new Response("", { status: 502 })
+        : real(input, init);
+  });
+  await seed(page, { messages: [] });
+  await ask(page);
+  await expect(card(page)).toBeVisible({ timeout: 20_000 });
+});
+
+test("looking for a lost deck stops after an hour or a new message", async ({ page }) => {
+  const calls = await fakeProject(page, () => []);
+  await page.route("**/v1/pipe/chat", (route) =>
+    route.fulfill({ contentType: "text/event-stream", body: sse("done", { ...ran, mapping_run_id: null }) }),
+  );
+  await page.clock.install();
+  await seed(page, { messages: [lostReply(Date.now() - 3_590_000)] }, { messages: [lostReply(Date.now())] });
+  await expect.poll(() => calls.projects).toBe(1);
+  await page.clock.runFor(60_000);
+  const expired = calls.projects;
+  expect(expired).toBeLessThanOrEqual(3); // ten seconds were left of the hour
+  await page.getByRole("button", { name: "Chat 1" }).click();
+  await expect.poll(() => calls.projects).toBeGreaterThan(expired);
+  await ask(page);
+  await expect(page.getByText("Fill it").last()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
+  const before = calls.projects;
+  await page.clock.runFor(30_000);
+  expect(calls.projects).toBe(before);
+});
+
+test("the status line is announced and does not scroll the chat", async ({ page }) => {
+  // route.fulfill sends a body in one piece, so fetch is faked to hold the stream open
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    const w = window as any;
+    w.scrolls = 0;
+    Element.prototype.scrollIntoView = () => void w.scrolls++;
+    window.fetch = async (input, init) => {
+      if (!String(input).endsWith("/v1/pipe/chat")) return real(input, init);
+      return new Response(new ReadableStream({ start: (c) => void (w.sse = c) }));
+    };
+  });
+  const push = async (event: string, data: object) => {
+    await page.waitForFunction(() => (window as any).sse);
+    await page.evaluate(
+      (frame) => (window as any).sse.enqueue(new TextEncoder().encode(frame)),
+      sse(event, data),
+    );
+  };
+  await seed(page, { messages: [] });
+  await ask(page);
+  const live = page.locator('[aria-live="polite"]');
+  const scrolls = () => page.evaluate(() => (window as any).scrolls as number);
+  await push("status", { description: "Mapping 1/9" });
+  await expect(page.getByText("Mapping 1/9")).toBeVisible();
+  const before = await scrolls();
+  await push("status", { description: "Mapping 2/9" });
+  await expect(page.getByText("Mapping 2/9")).toBeVisible();
+  expect.soft(await scrolls()).toBe(before);
+  await expect.soft(live).toHaveText("Mapping 2/9");
+  await push("delta", { content: "New text" });
+  await expect.poll(scrolls).toBeGreaterThan(before);
+});
+
+test("the template file input is reachable by keyboard", async ({ page }) => {
+  await seed(page, { messages: [] });
+  await page.getByRole("button", { name: "Templates", exact: true }).click();
+  const input = page.locator('input[type="file"]');
+  const label = page.locator("label", { has: input });
+  const shadow = () => label.evaluate((el) => getComputedStyle(el).boxShadow);
+  const plain = await shadow();
+  await input.focus();
+  await expect(input).toBeFocused();
+  expect(await shadow()).not.toBe(plain);
+});
+
+test("Escape closes settings only once a token is saved", async ({ page }) => {
+  await page.goto("/");
+  const dialog = page.getByRole("heading", { name: "Connection" });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  await page.getByLabel(/API token/).fill("x".repeat(40));
+  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});

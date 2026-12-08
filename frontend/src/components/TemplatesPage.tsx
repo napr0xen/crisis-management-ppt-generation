@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
   deleteTemplate,
   getScan,
   listTemplates,
@@ -24,6 +25,7 @@ export default function TemplatesPage() {
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [drag, setDrag] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
 
@@ -51,8 +53,16 @@ export default function TemplatesPage() {
     if (!runningKey) return;
     const running = runningKey.split(",");
     const timer = setInterval(async () => {
-      const latest = await Promise.all(running.map((id) => getScan(id).catch(() => null)));
-      if (latest.some((s) => s && s.status !== "scanning")) refresh();
+      let gone = false; // an API restart forgets its scans: only the list can say what is left
+      const latest = await Promise.all(
+        running.map((id) =>
+          getScan(id).catch((e) => {
+            gone ||= e instanceof ApiError && e.status === 404;
+            return null;
+          }),
+        ),
+      );
+      if (gone || latest.some((s) => s && s.status !== "scanning")) refresh();
       else setScans((all) => all.map((s) => latest.find((l) => l?.scan_id === s.scan_id) ?? s));
     }, POLL_MS);
     return () => clearInterval(timer);
@@ -72,6 +82,7 @@ export default function TemplatesPage() {
   async function upload() {
     if (!file) return;
     setError(null);
+    setUploading(true);
     try {
       const { scan_id } = await uploadTemplate(file, name.trim());
       setFile(null);
@@ -82,6 +93,8 @@ export default function TemplatesPage() {
       ]);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setUploading(false);
     }
   }
 
@@ -111,14 +124,14 @@ export default function TemplatesPage() {
             setDrag(false);
             pick(e.dataTransfer.files[0]);
           }}
-          className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed p-8 text-sm ${
+          className={`relative flex cursor-pointer focus-within:ring-2 focus-within:ring-indigo-500 flex-col items-center justify-center rounded-lg border-2 border-dashed p-8 text-sm ${
             drag ? "border-indigo-500 bg-indigo-50" : "border-slate-300 text-slate-500"
           }`}
         >
           <input
             type="file"
             accept=".pptx"
-            hidden
+            className="sr-only"
             onChange={(e) => {
               pick(e.target.files?.[0]);
               e.target.value = "";
@@ -140,7 +153,7 @@ export default function TemplatesPage() {
             className="flex-1 rounded-md border px-3 py-2 text-sm"
           />
           <button
-            disabled={!file || !name.trim()}
+            disabled={uploading || !file || !name.trim()}
             onClick={upload}
             className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
           >

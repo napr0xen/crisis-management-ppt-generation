@@ -11,6 +11,7 @@ export type Message = {
   content: string;
   files?: string[];
   pending?: boolean;
+  startedAt?: number; // when a reply was asked for, to find its deck if the stream is lost
   status?: string;
   stage?: Stage;
   error?: string;
