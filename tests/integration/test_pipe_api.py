@@ -312,7 +312,7 @@ async def test_map_template_without_a_choice_lists_candidates(client, session, u
     set_intent(monkeypatch, Intent(intent="map_template"))
     seen = {}
 
-    def render_candidates(documents):
+    def render_candidates(documents, library):
         seen["names"] = [d.filename for d in documents]
         return "PICK ONE"
 

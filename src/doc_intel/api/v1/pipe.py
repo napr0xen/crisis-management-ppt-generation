@@ -320,7 +320,8 @@ async def _flow(
         )
         or not library
     ):
-        deltas.append(render_candidates(visible))
+        offered = [t for t in library if intent.format in (None, t.format)]
+        deltas.append(render_candidates(visible, offered))
     else:
         matches = [t for t in library if intent.format in (None, t.format)]
         if intent.format and len(matches) == 1:

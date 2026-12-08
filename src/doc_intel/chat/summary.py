@@ -1,6 +1,7 @@
 """Chat markdown for `POST /v1/pipe/chat` (system-design § 9.5-9.6). Pure functions, no I/O."""
 
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from doc_intel.chat.edits import EditOp
@@ -174,8 +175,9 @@ def render_summary(
     return "\n".join(out)
 
 
-def render_candidates(documents: list[Document]) -> str:
-    """Numbered list of template-capable documents (pptx/docx/xlsx) asking the user to pick one.
+def render_candidates(documents: list[Document], library: Sequence[LibraryTemplate] = ()) -> str:
+    """Numbered list of template-capable documents (pptx/docx/xlsx) asking the user to pick one,
+    plus the library templates by name (unnumbered: the numbers are the uploads').
     No candidates at all -> ask the user to upload a PPTX, DOCX or XLSX template."""
     templates = [d for d in documents if doc_format(d) in TEMPLATE_FORMATS]
     if not templates:
@@ -185,6 +187,11 @@ def render_candidates(documents: list[Document]) -> str:
         "Which template should I fill?\n\n"
         + "\n".join(lines)
         + "\n\nReply with the number or the filename of the template to fill."
+        + (
+            f" Or name a library template: {', '.join(md(t.name) for t in library)}."
+            if library
+            else ""
+        )
     )
 
 

@@ -86,6 +86,13 @@ async def route(llm: LLMClient, messages: list[ChatMessage], documents: list[Doc
     return Intent(intent="map_template", format=fmt)
 
 
+# shortcut: EN/ES words that may surround a pick; another language is asked once more, add words
+_PICK_WORDS = frozenset(
+    "use fill the this that template file number option one please usa usar rellena la el "
+    "plantilla archivo numero número opción por favor".split()
+)
+
+
 def _confirmed(
     doc_id: uuid.UUID, messages: list[ChatMessage], documents: list[Document], fmt: str | None
 ) -> bool:
@@ -98,14 +105,22 @@ def _confirmed(
     # proves unreliable.
     templates = [d for d in documents if doc_format(d) in TEMPLATE_FORMATS]
     doc = next(d for d in templates if d.id == doc_id)
-    # shortcut: the only pptx/docx/xlsx in a chat is mapped without asking; a source memo of that
-    # format then becomes the template (re-adding it needs DELETE), drop this rule if users hit it.
+    # A lone Word or Excel file is as often the source, so it is asked about.
+    # shortcut: the only PowerPoint of a chat is mapped without asking; a source deck then becomes
+    # the template (re-adding it needs DELETE), ask for pptx too if users hit it.
     wanted = [d for d in templates if fmt in (None, doc_format(d))]
-    if doc.role == "template" or len(wanted) == 1:
+    if doc.role == "template" or (len(wanted) == 1 and doc_format(doc) == "pptx"):
         return True
-    last = next((m.content for m in reversed(messages) if m.role == "user"), "")
-    if doc.filename.lower() in last.lower():
-        return True
+    last = next((m.content for m in reversed(messages) if m.role == "user"), "").lower()
     # shortcut: the list number refers to the current document order; an upload between the list
     # and the reply can shift it, upgrade with pending_action.
-    return re.search(rf"\b{templates.index(doc) + 1}\b", last) is not None
+    number = rf"\b{templates.index(doc) + 1}\b"
+    name = doc.filename.lower()
+    if name not in last and re.search(number, last) is None:
+        return False
+    if doc_format(doc) == "pptx":
+        return True
+    # A request that merely mentions a Word or Excel file ("fill the template using x.docx") names
+    # its source: only a message that is the pick itself counts.
+    rest = re.sub(number, " ", last.replace(name, " "))
+    return set(re.findall(r"\w+", rest)) <= _PICK_WORDS

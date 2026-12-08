@@ -64,10 +64,10 @@ async def test_exactly_one_template_sets_id() -> None:
 
 
 async def test_template_document_id_counts_and_dedupes() -> None:
-    docx = _doc("r.docx", "docx")
-    llm = FakeLLM(_reply("map_template", template=docx.id, candidates=[docx.id, docx.id]))
-    result = await route(llm, _msgs("fill"), [docx])
-    assert result.template_document_id == docx.id
+    pptx = _doc("r.pptx", "pptx")
+    llm = FakeLLM(_reply("map_template", template=pptx.id, candidates=[pptx.id, pptx.id]))
+    result = await route(llm, _msgs("fill"), [pptx])
+    assert result.template_document_id == pptx.id
 
 
 async def test_several_candidates_have_no_template_id() -> None:
@@ -98,7 +98,7 @@ async def test_invalid_ids_dropped() -> None:
 
 async def test_format_comes_from_storage_key_not_filename() -> None:
     fake = _doc("x.pptx", "pdf")
-    real = _doc("notes.txt", "docx")
+    real = _doc("notes.txt", "pptx")
     llm = FakeLLM(_reply("map_template", candidates=[fake.id, real.id]))
     result = await route(llm, _msgs("fill"), [fake, real])
     assert result.template_document_id == real.id
@@ -204,3 +204,57 @@ async def test_format_filter_drops_other_format_candidates() -> None:
     llm = FakeLLM(_reply("map_template", candidates=[docx.id, pptx.id], fmt="pptx"))
     result = await route(llm, _msgs("make a deck"), [docx, pptx])
     assert result.template_document_id == pptx.id
+
+
+@pytest.mark.parametrize("ext", ["docx", "xlsx"])
+@pytest.mark.parametrize("asked", [False, True])
+async def test_a_lone_word_or_excel_file_is_never_taken_as_the_template_unasked(ext, asked) -> None:
+    # it is as likely the source: taking it removes its text from search for good
+    doc = _doc(f"report.{ext}", ext)
+    fmt = ext if asked else None
+    llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id], fmt=fmt))
+    result = await route(llm, _msgs("fill the template"), [_doc("n.pdf", "pdf"), doc])
+    assert result.intent == "map_template" and result.template_document_id is None
+
+
+@pytest.mark.parametrize("reply", ["1", "use report.docx"])
+async def test_a_lone_word_file_the_user_then_picks_is_confirmed(reply) -> None:
+    doc = _doc("report.docx", "docx")
+    llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
+    assert (await route(llm, _msgs(reply), [doc])).template_document_id == doc.id
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "fill the template using quarterly_report.docx",
+        "fill the template from quarterly_report.docx and notes.pdf",
+        "use the data in quarterly_report.docx to make the report",
+        "fill the Procurement review template using quarterly_report.docx",
+        "summarise quarterly_report.docx into the Finance department template",
+        "fill the template with 1 slide",
+        "rellena la plantilla con quarterly_report.docx",
+    ],
+)
+async def test_naming_a_word_source_in_a_request_does_not_pick_it_as_the_template(message) -> None:
+    doc = _doc("quarterly_report.docx", "docx")
+    llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
+    assert (await route(llm, _msgs(message), [doc])).template_document_id is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "1",
+        "1.",
+        "number 1 please",
+        "use quarterly_report.docx",
+        "Quarterly_Report.docx",
+        "fill the template quarterly_report.docx",
+        "usa quarterly_report.docx",
+    ],
+)
+async def test_a_message_that_is_only_the_pick_confirms_a_word_template(message) -> None:
+    doc = _doc("quarterly_report.docx", "docx")
+    llm = FakeLLM(_reply("map_template", template=doc.id, candidates=[doc.id]))
+    assert (await route(llm, _msgs(message), [doc])).template_document_id == doc.id

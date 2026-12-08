@@ -301,7 +301,7 @@ async def test_unchosen_uploaded_template_lists_candidates_not_the_library(
         return Intent(intent="map_template")
 
     monkeypatch.setattr(pipe, "route", route)
-    monkeypatch.setattr(pipe, "render_candidates", lambda docs: "PICK")
+    monkeypatch.setattr(pipe, "render_candidates", lambda docs, library: "PICK")
     async with live_app(migrated_db, vector_store, ScriptedLLM({}), start=False) as (ac, sm, app):
         await seed(app, sm, tmp_path, "Status deck")
         await api_file(ac, user_a, "tpl", "update.pptx", templates.pptx_template())
@@ -313,3 +313,31 @@ async def test_unchosen_uploaded_template_lists_candidates_not_the_library(
         app.state.go.set()
         frames = await turn(ac, user_a, ("user", "fill it"), files=(("tpl", "update.pptx"),))
     assert deltas(frames) == ["PICK"]
+
+
+async def test_a_word_source_is_asked_about_and_stays_a_source(
+    migrated_db, vector_store, user_a, tmp_path
+):
+    llm = ScriptedLLM({})
+    async with live_app(migrated_db, vector_store, llm, start=False) as (ac, sm, app):
+        lib = await seed(app, sm, tmp_path, "Weekly status")
+        await add_source(ac, sm, user_a, vector_store, app)
+        up = await api_file(ac, user_a, "memo", "memo.docx", unique("docx", "memo"))
+        memo = uuid.UUID(up["document_id"])
+        async with sm.begin() as s:
+            await s.execute(delete(Job).where(Job.user_id == user_a))
+            await s.execute(update(Document).where(Document.id == memo).values(status="indexed"))
+        llm.route = {
+            "intent": "map_template",
+            "template_document_id": str(memo),
+            "candidates": [str(memo)],
+        }
+        frames = await turn(
+            ac, user_a, ("user", "fill the template"), files=(("memo", "memo.docx"),)
+        )
+        text = "".join(deltas(frames))
+        assert "Which template should I fill?" in text and "memo.docx" in text
+        assert lib.name in text  # the library is offered too, to be picked by name
+        async with sm() as s:
+            role = await s.scalar(select(Document.role).where(Document.id == memo))
+        assert role == "source"
