@@ -911,3 +911,22 @@ Cause: the six-scout audit after Phase 40. The user approved three items. No cal
   - Pinned model-server command and a cold-cache replay check (ADR-025); stale README lines.
 - **Open:** a reload still loses the job's result in that chat, and a reload during ingestion or template analysis stops before mapping starts (server work, not planned); replay after a server restart not run; HarbourLink slide 8 description slot (Phase 39).
 - **Status:** gate passed. ruff check and format clean; `alembic check`: no new upgrade operations; `pytest tests/unit tests/integration tests/security`: 2973 passed; Playwright 16 passed (includes one live generation and download); ECC quality gate clean. Checked in Chrome at 574 px and 406 px. The live accuracy benchmark was not run: no `src/` change.
+
+## Phase 42: UI reliability and model-server experiments
+
+Cause: the user's request for speed, replay determinism and UI improvements.
+
+- **Entry:** Phase 41 (4cd70dd).
+- **Done (frontend only, no `src/` change):**
+  - A finished deck stays visible when reading it fails.
+  - After a reload or lost stream the UI looks for the deck for up to an hour and shows it (not in chats that have a conflict card or re-render).
+  - A chosen template that fails to upload sends no chat and keeps the draft.
+  - A template scan the server forgot stops showing as scanning.
+  - One upload per click.
+  - Enter during IME composition does not send.
+  - The status line is announced and no longer scrolls the chat.
+  - The template file input is reachable by keyboard.
+  - Escape closes settings once a token is saved.
+- **Measured and not adopted:** see ADR-026. No speed-up.
+- **Open:** a reload during ingestion or template analysis still stops before mapping starts; HarbourLink slide 8 description slot (Phase 39).
+- **Status:** gate: ruff check and format clean; `alembic check`: no new upgrade operations; `pytest tests/unit tests/integration tests/security`: 2973 passed; Playwright 31 passed (30 with a faked or no model plus 1 live generation and download); ECC quality gate clean. Chrome: reload during a live mapping, deck appeared 11 s later, download correct, no console errors. Not pushed or merged; awaiting the user.

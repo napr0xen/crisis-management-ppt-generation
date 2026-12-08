@@ -488,3 +488,36 @@ Names used below (tables, endpoints, paths) are defined in [data-model.md](data-
 **Measured.** Two passes in one server process gave identical replies, 16 of 16. Against the `_z1` run (an earlier process, same library versions): 15 of 16. The one difference started from an empty cache in both, so the prompt cache does not explain it.
 
 **Limits.** No cause is identified for the drift of ADR-024. A pass after a server restart has not been run. Pinning removes one variable; it does not show that replies are stable across processes.
+
+## ADR-026 — fp16 KV cache is faster but not adopted; replay across restarts
+
+**Status:** Accepted (Phase 42). Extends ADR-024 and ADR-025.
+
+**Context.** `mlx_lm.server` batches requests only without `--kv-bits` (ADR-024 left this untried). The run uses about 249 sequential calls; no call could be skipped with identical output.
+
+**Measured.** kv8 (current flags) against fp16 (the same server without `--kv-bits 8`):
+
+- 23 requests over 5,000 tokens, cold cache: 562 s vs 455 s; 16 of 23 replies identical.
+- 16 spread requests, cold: 194 s vs 161 s.
+- Concurrency 1/2/4 on 16 consecutive requests: kv8 189/181/178 s, replies identical (the server queues); fp16 152/143/failed s. At 2 one reply changed. At 4 the Metal GPU ran out of memory and the server's generation thread died.
+- Full three-document run with `--prompt-concurrency 1 --decode-concurrency 1` (tag `_fp1`) against the same-day control `_z1`: mapping 3019 s vs 3588 s (-16%); server footprint peak 15 GB (kv8 process: 14 GB).
+
+Correct / wrong / missing / avoidable partial, `score39.py ... strict`:
+
+| Document | Control (kv8) | fp16 |
+|---|---|---|
+| HarbourLink | 64/4/5/2 | 63/7/4/1 |
+| Procurement | 75/0/0/1 | 76/0/0/0 |
+| Finance (plus 2 partial by design) | 98/0/2/0 | 97/1/2/0 |
+
+Fabricated citations 0 and conflicts 0 in both. Of the 8 wrong fp16 values, 6 were also wrong in an earlier kv8 run; `compliance_risk_description_4` and `decisions_required_next_steps` were not wrong in `_v1`, `_y1` or `_z1`.
+
+**Decision.** Keep `--kv-bits 8`: the gate is no new wrong value. fp16 stays an option for an operator who accepts that trade; then `--prompt-concurrency 1 --decode-concurrency 1` is required.
+
+**Replay** (16 cold-cache requests, `replay41.py`). The original server process matched itself 16/16. Three later restarts with the same weights, libraries and flags matched each other 16/16 but only 12/16 against the original process. Cause not identified. So replies are not guaranteed to survive a restart, and a control run must come from the same server process as the candidate. This closes the open post-restart pass of ADR-025.
+
+**Also rejected, not measured.**
+
+- Caching model replies by request hash: does nothing for a first run, adds a new store of document text, freezes wrong answers.
+- Retrieval caching: under 5 s of about 3,400 s.
+- A silent-stream watchdog in the UI: inline answers send no keep-alive.
