@@ -1,98 +1,171 @@
 # Document Intelligence & Template Mapping Platform
 
-A local-first, domain-agnostic RAG platform. You chat in **Open WebUI**: upload source documents (PDF, DOCX, PPTX, XLSX, TXT, CSV, MD), ask questions, and get answers with **verified, verbatim citations**. You can also name a **PPTX, DOCX, or XLSX template** and get it back filled in place, with styles and layout preserved. Anything the sources can't prove is marked `[MISSING: …]` or `[CONFLICT: See Chat Summary]`, never guessed.
+A local-first, domain-agnostic RAG and document-generation platform for PDF, DOCX, PPTX, XLSX, TXT, CSV, and Markdown sources. It provides grounded answers in Open WebUI or the custom web UI, and can fill PPTX, DOCX, and XLSX templates without rewriting their layout or styles.
 
-> The repo name reflects the first use case (crisis-management slide decks). Nothing in the platform is domain-specific.
+> The repository name reflects the original crisis-management slide-deck use case. The platform itself is not domain-specific.
 
-**Status:** see [docs/implementation-roadmap.md](docs/implementation-roadmap.md), which records each phase's gate and open items.
+**Project status:** Phase 42 is the current work item. Phase 39-42 phase history, gates, live measurements, and open limitations are recorded in [docs/implementation-roadmap.md](docs/implementation-roadmap.md). Architecture decisions are in [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## What it does
+
+- **Grounded Q&A:** retrieves source passages, asks the LLM to answer, and verifies returned quotes against the retrieved chunks before displaying them.
+- **Template mapping:** builds a positional Anchor Map, extracts a Template IR, maps fields to evidence, computes supported aggregates in Python, and writes only mapped anchors in the original document.
+- **Structured output:** supports text, lists, tables, cards, charts, keyed records, ratings, synthesized summaries, and derived totals, counts, rankings, category breakdowns, and status rules.
+- **Template library:** reusable templates live in `templates/` and are synchronized into the library. The web UI and API can also upload and remove templates.
+- **Conversational edits:** edits create a new mapping run and versioned artifact. Values explicitly set through chat must appear in the user's message.
+- **Zero-fabrication defaults:** unverified values become missing or partial; a conflict preserves the candidates instead of choosing among them.
 
 ## How it works
 
+```text
+Open WebUI / React UI
+          |
+          v
+  FastAPI pipe/API endpoints
+          |
+          +--> PostgreSQL 16: projects, documents, jobs, templates, mapping runs, artifacts
+          +--> Qdrant: tenant-scoped dense vectors + local BM25 sparse vectors (RRF)
+          +--> Local storage: immutable uploads, parsed JSON, template files, versioned artifacts
+          |
+          +--> Parse/chunk with Docling, RapidOCR, openpyxl, or native text parsers
+          +--> Ollama or OpenAI-compatible LLM server
+          +--> Python-derived aggregation and deterministic quote verification
+          +--> Surgical PPTX/DOCX/XLSX writer
 ```
-Open WebUI chat ──Pipe Function──▶ FastAPI (native, MPS) ──▶ PostgreSQL 16 · Qdrant · ./data/storage
-                                       │
-                                       ├─ Docling + RapidOCR → structural chunks → qwen3-embedding (Ollama) + BM25 → Qdrant (RRF)
-                                       ├─ Q&A: hybrid retrieval → LLM → deterministic quote verification
-                                       └─ Templates: Anchor Map → Template IR → per-field evidence mapping
-                                                    → surgical in-place write → signed download link
-                                       ▼
-                                Ollama (native, Metal) — swappable to OpenAI/Anthropic via .env
-```
 
-- **Docker Compose:** Open WebUI, PostgreSQL 16, Qdrant.
-- **Native macOS (`uv`, Python 3.12):** FastAPI backend with Docling and the optional BGE reranker; Ollama for the LLM and `qwen3-embedding` embeddings.
-- **Isolation:** every row and vector is scoped by `user_id` + `project_id`; one project per Open WebUI chat.
+- Docker Compose runs Open WebUI, PostgreSQL, and Qdrant. 
+- The FastAPI backend, parsing, embedding, and LLM workloads run on the host for Apple Silicon acceleration. 
+- ℹ️ Every database row and vector is tenant-scoped by `user_id` + `project_id`.
 
-## Target machine: MacBook Pro M5 Pro, 24 GB
+## Target machine
 
-- ML runs natively because Docker on macOS has no Metal/MPS access.
+#### The reference target is a MacBook Pro M5 Pro with 24 GB of unified memory:
+
 - Cap Docker Desktop's VM memory at **3 GB**.
-- Default LLM: `qwen3:14b` (Q4_K_M, 10 GB resident at 8k context; the default `LLM_NUM_CTX` is 32768, which needs more, see the budget table below): `ollama pull qwen3:14b`. Use `qwen3:4b` (3.9 GB) if memory is tight.
-- Jobs run one at a time (`JOB_CONCURRENCY=1`). Docling and the reranker load lazily.
+- The default Ollama model is `qwen3:14b` with `LLM_NUM_CTX=32768`.
+- Use `qwen3:4b` for a lower-memory setup.
+- Jobs run one at a time by default (`JOB_CONCURRENCY=1`).
 - Start Ollama with `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_KEEP_ALIVE=10m`.
-- Faster on Apple silicon: serve the LLM with `mlx_lm.server` instead (pinned start command in `.env.example`; embeddings stay on Ollama).
-- Full budget table: [docs/architecture.md § 6](docs/architecture.md#6-memory-budget-24-gb-unified-memory).
+- Apple Silicon can instead use `mlx_lm.server`; the pinned command and pinned versions are in [.env.example](.env.example).
+- Dense embeddings stay in Ollama; sparse BM25 is computed locally. The reranker is optional and disabled by default.
+
+See [docs/architecture.md](docs/architecture.md) for the memory budget and runtime topology.
 
 ## Quick start
 
 ```bash
-cp .env.example .env          # set POSTGRES_PASSWORD (also in DATABASE_URL), PIPE_SHARED_SECRET, SIGNING_SECRET
-docker compose up -d          # Open WebUI :3000, Postgres :5432, Qdrant :6333 (localhost only)
+cp .env.example .env
+# Set POSTGRES_PASSWORD, PIPE_SHARED_SECRET, and SIGNING_SECRET.
+# Generate secrets with:
+# python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+
+docker compose up -d
 uv sync
 uv run alembic upgrade head
 uv run uvicorn doc_intel.main:app --host 127.0.0.1 --port 8000 --no-access-log --timeout-graceful-shutdown 5
-curl 127.0.0.1:8000/v1/health # {"status":"ok","postgres":"ok","qdrant":"ok",...}
-uv run pytest                 # integration tests use a throwaway doc_intel_test database
+
+curl 127.0.0.1:8000/v1/health
 ```
 
-## Custom web UI (`frontend/`)
+Docker services listen on Open WebUI port `3000`, PostgreSQL port `5432`, and Qdrant port `6333`. PostgreSQL and Qdrant bind to localhost only.
 
-A React UI that talks to the same API: chat sessions, a template library page (drag-and-drop upload, scan status, delete), multi-file attachments with a template picker, live progress, a download card, and clickable conflict cards that re-render the PPTX.
+The default LLM setup uses Ollama:
 
 ```bash
-cd frontend && npm install && npm run build   # the API then serves the UI at http://127.0.0.1:8000
-npm run dev                                   # or develop on http://localhost:5173 (CORS allowed)
+ollama pull qwen3:14b
+ollama pull qwen3-embedding:0.6b
+ollama serve
 ```
 
-On first open, enter the API token (`PIPE_SHARED_SECRET`) and a user id under **Settings**; both are kept in the browser's localStorage. Open WebUI and the Pipe keep working alongside it.
+Run the test suites from the project root:
 
-## Open WebUI Pipe setup
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest tests/unit tests/integration tests/security
+```
 
-The Pipe is the only bridge between Open WebUI and the backend. Its code is [integrations/openwebui/doc_intel_pipe.py](integrations/openwebui/doc_intel_pipe.py).
+## Custom web UI
 
-1. Start the services and the API on the host (see Quick start): `docker compose up -d`, then `uv run uvicorn doc_intel.main:app --host 127.0.0.1 --port 8000 --no-access-log --timeout-graceful-shutdown 5`.
-2. Open http://localhost:3000 → **Admin Panel → Functions → "+"** (new function). Paste the whole content of `integrations/openwebui/doc_intel_pipe.py`, save, and enable the function.
-3. Open the function's **Valves** (gear icon) and set:
-   - `BACKEND_URL` = `http://host.docker.internal:8000`
-   - `PIPE_SHARED_SECRET` = the same value as `PIPE_SHARED_SECRET` in `.env` (at least 32 characters)
-   - `TIMEOUT_S` = `1800`
-4. Turn off Open WebUI's built-in file handling for the Pipe model, so it does not inject file text itself: **Workspace → Models → edit the Pipe model → Capabilities**, untick **File Context** and **Builtin Tools** (`meta.capabilities` `file_context: false`, `builtin_tools: false`). The API alternative is `POST /api/v1/models/create` with `id` set to the Pipe id. See [architecture.md § 5](docs/architecture.md#5-open-webui-pipe-design).
-5. Use it: start a new chat, select the Pipe model, attach your documents and a template, and say "fill the template". The summary ends with a download link to `http://127.0.0.1:8000/...`. Open that link in the host browser; it expires, so download the file soon.
-6. Template library (optional): register reusable templates once, so users can attach only source documents and say "make a powerpoint out of this". Registration extracts the template fields up front (Ollama must be running), so chat runs skip that step.
-   ```bash
-   uv run python -m doc_intel.cli seed-template path/to/deck.pptx --name "Procurement Review" --description "Quarterly procurement status deck"
-   uv run python -m doc_intel.cli list-templates
-   uv run python -m doc_intel.cli show-template <id>
-   uv run python -m doc_intel.cli remove-template <id>
-   ```
-   Or drop the file into `templates/` (`TEMPLATES_DIR`): it is synced into the picker at startup and on `POST /v1/templates/sync`, named after the file; uploads in the web UI are saved there too. `reset-library` empties the library (the folder stays).
-   `--name` and `--description` are what users see in the chat picker. A template attached to the chat always takes precedence over the library.
-7. Edits: after a filled document, correct it in the same chat, for example "set the owner to Ann", "use the first value for customers affected" or "clear the date". Each edit renders a new version (`…_v2.pptx`) with its own download link; earlier versions stay downloadable. A typed value must be written in your message: the model never fills one in for you.
+Build the React UI and serve it from the FastAPI backend:
 
-Conventions: [docs/development-guidelines.md](docs/development-guidelines.md).
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+Then open `http://127.0.0.1:8000`. The built UI serves at `/`; development mode uses `http://localhost:5173`.
+
+```bash
+cd frontend
+npm run dev
+```
+
+The UI provides chat sessions, multi-file attachments, template selection, live job progress, download links, inline conflict resolution, and a template-library page with upload, scan status, and delete actions. Enter `PIPE_SHARED_SECRET` and a user ID under Settings; the browser keeps both in local storage.
+
+## Open WebUI Pipe
+
+The Pipe is the bridge between Open WebUI and the backend. Its implementation is [integrations/openwebui/doc_intel_pipe.py](integrations/openwebui/doc_intel_pipe.py).
+
+1. Start Docker and the native API as described in Quick start.
+2. Open `http://localhost:3000` and create a new function under **Admin Panel -> Functions**.
+3. Paste the full Pipe file into the function and set its valves:
+   - `BACKEND_URL = http://host.docker.internal:8000`
+   - `PIPE_SHARED_SECRET` to the same `.env` value
+   - `TIMEOUT_S = 1800`
+4. In the Pipe model's capabilities, disable **File Context** and **Builtin Tools**. This prevents Open WebUI from injecting file text alongside the Pipe.
+5. Start a chat, attach source documents and optionally a template, then request a fill or Q&A answer.
+
+After a mapping run, the summary contains a signed, short-lived download URL. Download the artifact promptly after it is rendered.
+
+## Template library
+
+Place reusable PPTX, DOCX, or XLSX files in `templates/`. The backend synchronizes new or changed files at startup and on `POST /v1/templates/sync`.
+
+The same library is available through the custom UI and HTTP API:
+
+- `GET /v1/library/templates`
+- `POST /v1/library/templates`
+- `DELETE /v1/library/templates/{id}`
+- `GET /v1/library/scans/{scan_id}`
+
+The CLI remains available:
+
+```bash
+uv run python -m doc_intel.cli seed-template path/to/deck.pptx --name "Procurement Review" --description "Quarterly procurement status deck"
+uv run python -m doc_intel.cli list-templates
+uv run python -m doc_intel.cli show-template <id>
+uv run python -m doc_intel.cli remove-template <id>
+uv run python -m doc_intel.cli reset-library
+```
+
+Template extraction is cached. Sync re-extracts changed files and files extracted by an older IR-builder version; adopted copies keep the IR that was used when they were chosen.
+
+## Mapping and verification behavior
+
+- Template anchors are stable within the exact uploaded template file.
+- PPTX, DOCX, and XLSX writers patch or modify only their mapped fields while preserving existing package parts and styles.
+- Missing evidence is written as `[MISSING: ...]` and conflicts are written as `[CONFLICT: See Chat Summary]` unless configured otherwise.
+- Quotes must come from tenant-scoped retrieved chunks and be verified against the source text.
+- Derived values are computed from structured table rows in Python and cited per row; the LLM chooses bindings but not aggregate results.
+- Table summary and carry-forward rows are excluded from derived totals when the parser can identify or the code can verify them.
+- A synthesis or computed status is marked partial unless it is fully grounded.
+- Chat edits use user-written values and create versioned outputs such as `_v2.pptx`.
 
 ## Documentation
 
-| Doc | Contents |
+| Document | Contents |
 |---|---|
-| [requirements.md](docs/requirements.md) | functional/non-functional requirements, formats, security rules, out of scope |
-| [architecture.md](docs/architecture.md) | components, ingestion/Q&A/mapping flows, Open WebUI Pipe, RAM budget |
-| [system-design.md](docs/system-design.md) | modules, `AnchorMap`, `TemplateIR`, `FieldMappingResult`, state machine, writers |
-| [data-model.md](docs/data-model.md) | PostgreSQL schema, Qdrant collection, storage layout |
-| [api-specification.md](docs/api-specification.md) | endpoints, auth headers, SSE events, schemas |
-| [implementation-roadmap.md](docs/implementation-roadmap.md) | every phase with its entry/exit gates |
-| [development-guidelines.md](docs/development-guidelines.md) | layout, typing, async, errors, logging, config, git |
-| [testing-strategy.md](docs/testing-strategy.md) | unit, integration, isolation, RAG eval, template fidelity |
-| [DECISIONS.md](docs/DECISIONS.md) | the architecture decision records |
+| [README.md](README.md) | project overview and setup |
+| [docs/requirements.md](docs/requirements.md) | functional and non-functional requirements |
+| [docs/architecture.md](docs/architecture.md) | runtime topology, retrieval, memory, and components |
+| [docs/system-design.md](docs/system-design.md) | AnchorMap, TemplateIR, mapping state, derived fields, and writers |
+| [docs/data-model.md](docs/data-model.md) | PostgreSQL, Qdrant, storage layout |
+| [docs/api-specification.md](docs/api-specification.md) | endpoints, auth, SSE events, and schemas |
+| [docs/implementation-roadmap.md](docs/implementation-roadmap.md) | phase status, gates, live runs, and open items |
+| [docs/development-guidelines.md](docs/development-guidelines.md) | repository conventions and development commands |
+| [docs/testing-strategy.md](docs/testing-strategy.md) | unit, integration, isolation, RAG, and template fidelity tests |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | accepted architecture decision records |
 
-Contributor and agent rules: [CLAUDE.md](CLAUDE.md).
+Contributor and agent rules are in [CLAUDE.md](CLAUDE.md).
